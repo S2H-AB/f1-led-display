@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
 #include <WiFi.h>
+#include <time.h>
 #include "secrets.h"
 
 // Panel dimensions (64x32 single module)
@@ -128,6 +129,14 @@ Serial.println();
 if (WiFi.status() == WL_CONNECTED) {
     Serial.print("Wi-Fi connected! IP: ");
     Serial.println(WiFi.localIP());
+   configTzTime("MST7MDT,M3.2.0,M11.1.0", "pool.ntp.org", "time.nist.gov");
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo, 10000)) {
+        Serial.print("NTP synced: ");
+        Serial.println(&timeinfo, "%Y-%m-%d %H:%M:%S");
+    } else {
+        Serial.println("NTP sync pending.");
+    } 
 } else {
     Serial.println("Wi-Fi timed out; continuing display.");
 }  
