@@ -113,6 +113,7 @@ void renderFlag(uint8_t flag) {
 
 void setup() {
    Serial.begin(115200);
+   delay(4000);
  WiFi.mode(WIFI_STA);
 WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 Serial.print("Connecting to Wi-Fi");
@@ -175,5 +176,12 @@ void loop() {
         currentFlag = (currentFlag + 1) % FLAG_COUNT;
         renderFlag(currentFlag);
         Serial.printf("Active Flag Index: %u\n", currentFlag);
+    if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("Wi-Fi IP: ");
+    Serial.println(WiFi.localIP());
+} else {
+    Serial.print("Wi-Fi status code: ");
+    Serial.println(WiFi.status());
+} 
     }
 }
