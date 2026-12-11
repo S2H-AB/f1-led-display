@@ -6,21 +6,21 @@
 #define PANEL_RES_Y 32
 #define PANEL_CHAIN 1
 
-// Waveshare HUB75 Pinout
-#define R1_PIN 42
-#define G1_PIN 41
-#define B1_PIN 40
-#define R2_PIN 38
-#define G2_PIN 39
-#define B2_PIN 37
-#define A_PIN  45
-#define B_PIN  36
-#define C_PIN  48
-#define D_PIN  35
-#define E_PIN  21
-#define LAT_PIN 47
-#define OE_PIN  14
-#define CLK_PIN 2
+// Waveshare ESP32-S3-RGB-Matrix HUB75 Pinout
+#define R1_PIN  4
+#define G1_PIN  5
+#define B1_PIN  6
+#define R2_PIN  7
+#define G2_PIN  15
+#define B2_PIN  16
+#define A_PIN   18
+#define B_PIN   8
+#define C_PIN   3
+#define D_PIN   42
+#define E_PIN   9
+#define LAT_PIN 40
+#define OE_PIN  2
+#define CLK_PIN 41
 
 MatrixPanel_I2S_DMA *dma_display = nullptr;
 
@@ -110,9 +110,10 @@ void renderFlag(uint8_t flag) {
 }
 
 void setup() {
-    Serial.begin(115200);
-    delay(300);
-    Serial.println("Booting Waveshare ESP32-S3 64x32 F1 Flag Test...");
+   Serial.begin(115200);
+delay(300);
+Serial.println("Booting Waveshare ESP32-S3 64x32 F1 Flag Test...");
+Serial.flush();
 
     HUB75_I2S_CFG::i2s_pins _pins = {
         R1_PIN, G1_PIN, B1_PIN,
