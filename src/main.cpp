@@ -1,5 +1,7 @@
 #include <Arduino.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
+#include <WiFi.h>
+#include "secrets.h"
 
 // Panel dimensions (64x32 single module)
 #define PANEL_RES_X 64
@@ -111,6 +113,23 @@ void renderFlag(uint8_t flag) {
 
 void setup() {
    Serial.begin(115200);
+ WiFi.mode(WIFI_STA);
+WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+Serial.print("Connecting to Wi-Fi");
+
+unsigned long wifiStart = millis();
+while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < 15000) {
+    delay(500);
+    Serial.print(".");
+}
+Serial.println();
+
+if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("Wi-Fi connected! IP: ");
+    Serial.println(WiFi.localIP());
+} else {
+    Serial.println("Wi-Fi timed out; continuing display.");
+}  
 delay(300);
 Serial.println("Booting Waveshare ESP32-S3 64x32 F1 Flag Test...");
 Serial.flush();
