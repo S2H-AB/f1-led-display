@@ -505,6 +505,36 @@ static void makeTeamLogoUrl(UpperSportType sport, const char* abbreviation, char
 }
 
 static const char* DEFAULT_USER_AGENT = "ESP32S3";
+static const unsigned long HTTP_READ_TIMEOUT_MS = 8000;
+
+// Reads the whole response body. Unlike HTTPClient::getString(), which busy-polls while
+// waiting for data, this sleeps 1 ms between polls. The fetch task runs on core 0, and
+// a busy loop there starves the idle task until the task watchdog resets the board.
+static bool readBody(HTTPClient& http, String& body, const char* label) {
+    int expected = http.getSize();  // -1 when the server sends no Content-Length
+    if (expected > 0) body.reserve(expected);
+    NetworkClient* stream = http.getStreamPtr();
+    uint8_t buf[1024];
+    unsigned long lastDataMs = millis();
+    while (expected < 0 || (int)body.length() < expected) {
+        int available = stream->available();
+        if (available > 0) {
+            int n = stream->read(buf, min(available, (int)sizeof(buf)));
+            if (n > 0) {
+                body.concat((const char*)buf, n);
+                lastDataMs = millis();
+            }
+        } else if (!stream->connected()) {
+            break;
+        } else if (millis() - lastDataMs > HTTP_READ_TIMEOUT_MS) {
+            Serial.printf("%s read timeout after %u bytes\n", label, (unsigned)body.length());
+            return false;
+        } else {
+            delay(1);
+        }
+    }
+    return expected < 0 || (int)body.length() == expected;
+}
 
 // GETs a URL and parses the JSON body. When a filter is given, only those fields are kept.
 static bool fetchJson(const String& url, JsonDocument& doc, const JsonDocument* filter,
@@ -514,6 +544,7 @@ static bool fetchJson(const String& url, JsonDocument& doc, const JsonDocument* 
     client.setInsecure();
     HTTPClient http;
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    http.useHTTP10(true);  // no chunked transfer encoding, so the body can be read as-is
     if (!http.begin(client, url)) {
         Serial.printf("%s http.begin() failed\n", label);
         return false;
@@ -526,8 +557,10 @@ static bool fetchJson(const String& url, JsonDocument& doc, const JsonDocument* 
         http.end();
         return false;
     }
-    String payload = http.getString();
+    String payload;
+    bool complete = readBody(http, payload, label);
     http.end();
+    if (!complete) return false;
     DeserializationError err = filter
         ? deserializeJson(doc, payload, DeserializationOption::Filter(filter->as<JsonVariantConst>()),
                           DeserializationOption::NestingLimit(25))
