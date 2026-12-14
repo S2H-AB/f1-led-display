@@ -33,7 +33,6 @@
 
 MatrixPanel_I2S_DMA *dma_display = nullptr;
 static const int MAX_UPPER_GAMES = 80;
-static const int MAX_DAILY_EVENTS = 80;
 
 enum UpperSportType {
     SPORT_UPPER_NHL = 0,
@@ -63,26 +62,17 @@ struct UpperGameItem {
     char awayLogoUrl[180];
     char homeLogoUrl[180];
     char startDayStr[4];
-    char homeCity[32];
 };
 
-struct SportsFeedEntry {
-    char league[8];
-    bool isLive;
-    char gameId[24];
-    char awayAbbr[6];
-    char homeAbbr[6];
-    int awayScore;
-    int homeScore;
-    char periodStr[8];
-    char clockOrStartStr[10];
-    uint8_t occupiedBases;
-    uint8_t outs;
-    bool topInning;
-    char awayLogoUrl[180];
-    char homeLogoUrl[180];
-    char homeCity[32];
-};
+static const char* leagueName(UpperSportType sport) {
+    switch (sport) {
+        case SPORT_UPPER_NHL: return "NHL";
+        case SPORT_UPPER_NFL: return "NFL";
+        case SPORT_UPPER_NBA: return "NBA";
+        case SPORT_UPPER_MLB: return "MLB";
+        default: return "F1";
+    }
+}
 
 struct FinalGameRecord {
     UpperSportType sport;
@@ -91,22 +81,12 @@ struct FinalGameRecord {
     UpperGameItem game;
 };
 
-struct HomeWeatherCacheEntry {
-    char city[32];
-    double latitude;
-    double longitude;
-    int temperatureC;
-    bool coordinatesValid;
-    bool weatherValid;
-    unsigned long lastAttemptMs;
-};
-
 UpperGameItem upperGames[MAX_UPPER_GAMES];
 int upperGameCount = 0;
 int upperGameIndex = 0;
-static HomeWeatherCacheEntry homeWeatherCache[MAX_DAILY_EVENTS] = {};
-static int homeWeatherCacheCount = 0;
 
+// Team logo support: downloads ESPN/NHL PNG logos, scales them to 20x16 and caches the
+// current away/home pair. Not drawn on the single 64x32 panel yet; kept for the 2x2 matrix.
 static const int TEAM_LOGO_W = 20;
 static const int TEAM_LOGO_H = 16;
 static PNG teamLogoPng;
@@ -139,7 +119,6 @@ int forecastHighs[4] = {};
 int forecastLows[4] = {};
 char forecastDays[4][4] = {"TOD", "MON", "TUE", "WED"};
 int forecastDayCount = 0;
-char f1Leader[24] = "F1 LEADERBOARD";
 char f1Rows[3][24] = {"F1 DATA UNAVAILABLE", "", ""};
 int f1RowCount = 0;
 char sportsTicker[1400] = "NO SPORTS SCORES   ";
@@ -417,17 +396,6 @@ void drawTeamCrest8x8(int x0, int y0, UpperSportType sport, const char* abbr) {
     }
 }
 
-void drawTeamAbbrBadge(int x0, int y0, UpperSportType sport, const char* abbr) {
-    TeamVisualStyle st = getTeamVisualStyle(sport, abbr);
-    uint16_t primaryCol = dma_display->color565(st.r1, st.g1, st.b1);
-
-    dma_display->setTextSize(1);
-    dma_display->setTextWrap(false);
-    dma_display->setTextColor(primaryCol);
-    dma_display->setCursor(x0 + 1, y0 + 1);
-    dma_display->print(abbr);
-}
-
 void drawFootballPossessionIcon(int x, int y) {
     uint16_t brown = dma_display->color565(185, 100, 35);
     uint16_t white = dma_display->color565(255, 255, 255);
@@ -496,7 +464,7 @@ static void prepareTeamLogoCache(const UpperGameItem& game) {
     char awayCanonicalUrl[180], homeCanonicalUrl[180];
     makeTeamLogoUrl(game.sport, game.awayAbbr, awayCanonicalUrl, sizeof(awayCanonicalUrl));
     makeTeamLogoUrl(game.sport, game.homeAbbr, homeCanonicalUrl, sizeof(homeCanonicalUrl));
-    Serial.printf("%s logos for %s vs %s: %s | %s\n", game.sport == SPORT_UPPER_NFL ? "NFL" : game.sport == SPORT_UPPER_NHL ? "NHL" : game.sport == SPORT_UPPER_NBA ? "NBA" : "MLB", game.awayAbbr, game.homeAbbr,
+    Serial.printf("%s logos for %s vs %s: %s | %s\n", leagueName(game.sport), game.awayAbbr, game.homeAbbr,
                   awayCanonicalUrl, homeCanonicalUrl);
     if (strcmp(cachedAwayLogoUrl, awayCanonicalUrl) != 0) {
         strlcpy(cachedAwayLogoUrl, awayCanonicalUrl, sizeof(cachedAwayLogoUrl));
@@ -569,486 +537,258 @@ static void makeTeamLogoUrl(UpperSportType sport, const char* abbreviation, char
     snprintf(out, outSize, "https://a.espncdn.com/i/teamlogos/%s/500/%s.png", league, slug);
 }
 
-void fetchUpperNhlAndNflGames() {
-    if (WiFi.status() != WL_CONNECTED) {
-        Serial.println("Upper fetch skipped: WiFi not connected");
-        return;
-    }
+static const char* DEFAULT_USER_AGENT = "ESP32S3";
 
-    upperGameCount = 0;
-
-    // 1. Fetch NHL games (live + pregame/not active)
-    {
-        WiFiClientSecure client;
-        client.setInsecure();
-        HTTPClient http;
-        http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-        if (http.begin(client, "https://api-web.nhle.com/v1/score/now")) {
-            http.addHeader("User-Agent", "ESP32S3");
-            http.addHeader("Accept-Encoding", "identity");
-            int code = http.GET();
-            Serial.printf("NHL HTTP code: %d\n", code);
-            if (code == HTTP_CODE_OK) {
-                String payload = http.getString();
-                Serial.printf("NHL payload bytes: %d\n", payload.length());
-
-                JsonDocument filter;
-                filter["games"][0]["gameState"] = true;
-                filter["games"][0]["id"] = true;
-                filter["games"][0]["period"] = true;
-                filter["games"][0]["periodDescriptor"]["periodType"] = true;
-                filter["games"][0]["clock"]["timeRemaining"] = true;
-                filter["games"][0]["clock"]["inIntermission"] = true;
-                filter["games"][0]["startTimeUTC"] = true;
-                filter["games"][0]["awayTeam"]["abbrev"] = true;
-                filter["games"][0]["awayTeam"]["logo"] = true;
-                filter["games"][0]["awayTeam"]["score"] = true;
-                filter["games"][0]["awayTeam"]["sog"] = true;
-                filter["games"][0]["homeTeam"]["abbrev"] = true;
-                filter["games"][0]["homeTeam"]["placeName"]["default"] = true;
-                filter["games"][0]["homeTeam"]["logo"] = true;
-                filter["games"][0]["homeTeam"]["score"] = true;
-                filter["games"][0]["homeTeam"]["sog"] = true;
-
-                JsonDocument doc;
-                DeserializationError err = deserializeJson(doc, payload, DeserializationOption::Filter(filter),DeserializationOption::NestingLimit(25) );
-                if (err) {
-                    Serial.printf("NHL JSON error: %s\n", err.c_str());
-                } else {
-                    JsonArray gamesArr = doc["games"].as<JsonArray>();
-                    Serial.printf("NHL raw games in JSON: %d\n", (int)gamesArr.size());
-                    for (JsonObject g : gamesArr) {
-                        if (upperGameCount >= MAX_UPPER_GAMES) break;
-                        const char* st = g["gameState"] | "";
-        bool live = (strcmp(st, "LIVE") == 0 || strcmp(st, "CRIT") == 0);
-                        bool pre  = (strcmp(st, "FUT") == 0 || strcmp(st, "PRE") == 0);
-        bool final = (strcmp(st, "OFF") == 0 || strcmp(st, "FINAL") == 0);
-        if (!live && !pre && !final) continue;
-
-                        UpperGameItem item = {};
-                        item.sport = SPORT_UPPER_NHL;
-                        item.isLive = live;
-                        item.isFinal = final;
-                        snprintf(item.gameId, sizeof(item.gameId), "%u", (unsigned)(g["id"] | 0));
-                        strlcpy(item.awayAbbr, g["awayTeam"]["abbrev"] | "AWY", sizeof(item.awayAbbr));
-                        strlcpy(item.homeAbbr, g["homeTeam"]["abbrev"] | "HME", sizeof(item.homeAbbr));
-                        strlcpy(item.homeCity, g["homeTeam"]["placeName"]["default"] | "", sizeof(item.homeCity));
-                        strlcpy(item.awayLogoUrl, g["awayTeam"]["logo"] | "", sizeof(item.awayLogoUrl));
-                        strlcpy(item.homeLogoUrl, g["homeTeam"]["logo"] | "", sizeof(item.homeLogoUrl));
-                        item.awayScore = g["awayTeam"]["score"] | 0;
-                        item.homeScore = g["homeTeam"]["score"] | 0;
-
-                        if (final) {
-                            int finalPeriod = g["period"] | 3;
-                            const char* finalPeriodType = g["periodDescriptor"]["periodType"] | "";
-                            strlcpy(item.periodStr, (finalPeriod >= 4 || strcmp(finalPeriodType, "SO") == 0) ? "OT" : "FINAL", sizeof(item.periodStr));
-                            strlcpy(item.clockOrStartStr, "FINAL", sizeof(item.clockOrStartStr));
-                            strlcpy(item.detailStr, "NHL FINAL", sizeof(item.detailStr));
-                        } else if (live) {
-                            int per = g["period"] | 1;
-                            const char* pt = g["periodDescriptor"]["periodType"] | "";
-                            if (strcmp(pt, "SO") == 0 || per >= 5) strlcpy(item.periodStr, "SO", sizeof(item.periodStr));
-                            else if (per == 4) strlcpy(item.periodStr, "OT", sizeof(item.periodStr));
-                            else snprintf(item.periodStr, sizeof(item.periodStr), "P%d", per);
-
-                            if (g["clock"]["inIntermission"] | false) {
-                                strlcpy(item.clockOrStartStr, "INT", sizeof(item.clockOrStartStr));
-                            } else {
-                                strlcpy(item.clockOrStartStr, g["clock"]["timeRemaining"] | "00:00", sizeof(item.clockOrStartStr));
-                            }
-                            int aSog = g["awayTeam"]["sog"] | 0;
-                            int hSog = g["homeTeam"]["sog"] | 0;
-                            snprintf(item.detailStr, sizeof(item.detailStr), "SOG %d-%d", aSog, hSog);
-                        } else {
-                            strlcpy(item.periodStr, "PRE", sizeof(item.periodStr));
-                            formatLocalStartFromIsoUtc(g["startTimeUTC"] | "", item.clockOrStartStr, sizeof(item.clockOrStartStr));
-                            strlcpy(item.detailStr, "NHL PREGAME", sizeof(item.detailStr));
-                        }
-
-                        upperGames[upperGameCount++] = item;
-                    }
-                }
-            }
-            http.end();
-        } else {
-            Serial.println("NHL http.begin() failed");
-        }
-    }
-
-    // 2. Fetch NFL games (live + pregame/not active)
-    {
-        WiFiClientSecure client;
-        client.setInsecure();
-        HTTPClient http;
-        http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-        String nflUrl = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard";
-        struct tm nflLocalDate;
-        if (getLocalTime(&nflLocalDate, 10)) {
-            char dateParam[16];
-            if (strftime(dateParam, sizeof(dateParam), "?dates=%Y%m%d", &nflLocalDate) > 0) nflUrl += dateParam;
-        } else {
-            Serial.println("NFL date unavailable; ESPN scoreboard may include other days");
-        }
-        int nflCountBeforeFetch = upperGameCount;
-        if (http.begin(client, nflUrl)) {
-            http.addHeader("User-Agent", "ESP32S3");
-            http.addHeader("Accept-Encoding", "identity");
-            int code = http.GET();
-            Serial.printf("NFL HTTP code: %d\n", code);
-            if (code == HTTP_CODE_OK) {
-                String payload = http.getString();
-                Serial.printf("NFL payload bytes: %d\n", payload.length());
-
-                JsonDocument filter;
-                filter["events"][0]["date"] = true;
-                filter["events"][0]["id"] = true;
-                filter["events"][0]["status"]["type"]["state"] = true;
-                filter["events"][0]["status"]["period"] = true;
-                filter["events"][0]["status"]["displayClock"] = true;
-                filter["events"][0]["status"]["type"]["shortDetail"] = true;
-                filter["events"][0]["status"]["type"]["detail"] = true;
-                filter["events"][0]["competitions"][0]["competitors"][0]["homeAway"] = true;
-                filter["events"][0]["competitions"][0]["competitors"][0]["score"] = true;
-                filter["events"][0]["competitions"][0]["competitors"][0]["team"]["id"] = true;
-                filter["events"][0]["competitions"][0]["competitors"][0]["team"]["abbreviation"] = true;
-                filter["events"][0]["competitions"][0]["competitors"][0]["team"]["location"] = true;
-                filter["events"][0]["competitions"][0]["competitors"][0]["team"]["logo"] = true;
-                filter["events"][0]["competitions"][0]["competitors"][0]["team"]["logos"][0]["href"] = true;
-                filter["events"][0]["competitions"][0]["situation"]["possession"] = true;
-                filter["events"][0]["competitions"][0]["situation"]["downDistanceText"] = true;
-                filter["events"][0]["competitions"][0]["situation"]["down"] = true;
-                filter["events"][0]["competitions"][0]["situation"]["yardsToGo"] = true;
-                filter["events"][0]["competitions"][0]["venue"]["address"]["city"] = true;
-
-                JsonDocument doc;
-                DeserializationError err = deserializeJson(doc, payload, DeserializationOption::Filter(filter), DeserializationOption::NestingLimit(25));
-                if (err) {
-                    Serial.printf("NFL JSON error: %s\n", err.c_str());
-                } else {
-                    JsonArray evArr = doc["events"].as<JsonArray>();
-                    Serial.printf("NFL raw events in JSON: %d\n", (int)evArr.size());
-                    for (JsonObject ev : evArr) {
-                        if (upperGameCount >= MAX_UPPER_GAMES) break;
-                        const char* st = ev["status"]["type"]["state"] | "";
-                        bool live = (strcmp(st, "in") == 0);
-                        bool pre  = (strcmp(st, "pre") == 0);
-                        bool final = (strcmp(st, "post") == 0);
-                        if (!live && !pre && !final) continue;
-
-                        UpperGameItem item = {};
-                        item.sport = SPORT_UPPER_NFL;
-                        item.isLive = live;
-                        item.isFinal = final;
-                        strlcpy(item.gameId, ev["id"] | "", sizeof(item.gameId));
-
-                        JsonArray cArr = ev["competitions"].as<JsonArray>();
-                        if (cArr.size() == 0) continue;
-                        JsonObject comp = cArr[0];
-                        const char* venueCity = comp["venue"]["address"]["city"] | "";
-
-                        
-                        JsonObject sit  = comp["situation"];
-                        const char* possId = sit["possession"] | "";
-
-                        JsonArray compArr = comp["competitors"].as<JsonArray>();
-                        for (JsonObject c : compArr) {
-                            const char* side = c["homeAway"] | "";
-                            const char* abbr = c["team"]["abbreviation"] | "NFL";
-                            const char* teamCity = c["team"]["location"] | "";
-                            const char* logo = c["team"]["logo"] | "";
-                            if (!logo[0]) logo = c["team"]["logos"][0]["href"] | "";
-                            char fallbackLogoUrl[180];
-                            if (!logo[0]) {
-                                makeTeamLogoUrl(SPORT_UPPER_NFL, abbr, fallbackLogoUrl, sizeof(fallbackLogoUrl));
-                                logo = fallbackLogoUrl;
-                            }
-                            const char* tid  = c["team"]["id"] | "";
-                            int scr = atoi(c["score"] | "0");
-                            bool hasBall = (live && strlen(possId) > 0 && strcmp(possId, tid) == 0);
-
-                            if (strcmp(side, "away") == 0) {
-                                strlcpy(item.awayAbbr, abbr, sizeof(item.awayAbbr));
-                                strlcpy(item.awayLogoUrl, logo, sizeof(item.awayLogoUrl));
-                                item.awayScore = scr;
-                                item.awayPossession = hasBall;
-                            } else if (strcmp(side, "home") == 0) {
-                                strlcpy(item.homeAbbr, abbr, sizeof(item.homeAbbr));
-                                strlcpy(item.homeCity, venueCity[0] ? venueCity : teamCity, sizeof(item.homeCity));
-                                strlcpy(item.homeLogoUrl, logo, sizeof(item.homeLogoUrl));
-                                item.homeScore = scr;
-                                item.homePossession = hasBall;
-                            }
-                        }
-
-                        if (final) {
-                            int finalPeriod = ev["status"]["period"] | 4;
-                            strlcpy(item.periodStr, finalPeriod > 4 ? "OT" : "FINAL", sizeof(item.periodStr));
-                            strlcpy(item.clockOrStartStr, "FINAL", sizeof(item.clockOrStartStr));
-                            strlcpy(item.detailStr, "NFL FINAL", sizeof(item.detailStr));
-                        } else if (live) {
-                            int per = ev["status"]["period"] | 1;
-                            if (per > 4) strlcpy(item.periodStr, "OT", sizeof(item.periodStr));
-                            else snprintf(item.periodStr, sizeof(item.periodStr), "Q%d", per);
-
-                            const char* statusShort = ev["status"]["type"]["shortDetail"] | "";
-                            const char* statusDetail = ev["status"]["type"]["detail"] | "";
-                            if (containsIgnoreCase(statusShort, "half") || containsIgnoreCase(statusDetail, "half"))
-                                strlcpy(item.clockOrStartStr, "HALF", sizeof(item.clockOrStartStr));
-                            else
-                                strlcpy(item.clockOrStartStr, ev["status"]["displayClock"] | "0:00", sizeof(item.clockOrStartStr));
-                            int down = sit["down"] | 0;
-                            int yardsToGo = sit["yardsToGo"] | -1;
-                            if (down > 0 && yardsToGo >= 0) {
-                                const char* ordinal = down == 1 ? "ST" : down == 2 ? "ND" : down == 3 ? "RD" : "TH";
-                                snprintf(item.detailStr, sizeof(item.detailStr), "%d%s & %d", down, ordinal, yardsToGo);
-                            } else {
-                                char compactDownDistance[24];
-                                strlcpy(compactDownDistance, sit["downDistanceText"] | "NFL LIVE", sizeof(compactDownDistance));
-                                char* fieldPosition = strstr(compactDownDistance, " at ");
-                                if (!fieldPosition) fieldPosition = strstr(compactDownDistance, " AT ");
-                                if (fieldPosition) *fieldPosition = '\0';
-                                strlcpy(item.detailStr, compactDownDistance, sizeof(item.detailStr));
-                            }
-                        } else {
-                            strlcpy(item.periodStr, "PRE", sizeof(item.periodStr));
-                            const char* startIso = ev["date"] | "";
-                            formatLocalStartFromIsoUtc(startIso, item.clockOrStartStr, sizeof(item.clockOrStartStr));
-                            formatLocalDayFromIsoUtc(startIso, item.startDayStr, sizeof(item.startDayStr));
-                            strlcpy(item.detailStr, "NFL PREGAME", sizeof(item.detailStr));
-                        }
-
-                        upperGames[upperGameCount++] = item;
-                    }
-                }
-            }
-            http.end();
-        } else {
-            Serial.println("NFL http.begin() failed");
-        }
-        Serial.printf("NFL games added for local date: %d\n", upperGameCount - nflCountBeforeFetch);
-    }
-
-    if (upperGameCount > 0) {
-        upperGameIndex %= upperGameCount;
-    } else {
-        upperGameIndex = 0;
-    }
-    Serial.printf("Upper slate -> %d active/pregame NHL+NFL games\n", upperGameCount);
-
-}
-
-void addSportsFeedEntry(SportsFeedEntry* arr, int* cnt, const char* league, bool live,
-                    const char* away, const char* home, int aScr, int hScr,
-                    const char* per, const char* clkOrStart,
-                    const char* awayLogo = "", const char* homeLogo = "",
-                    const char* homeCity = "", const char* gameId = "") {
-    if (*cnt >= MAX_DAILY_EVENTS) return;
-    SportsFeedEntry& e = arr[*cnt];
-    strlcpy(e.league, league, sizeof(e.league));
-    e.isLive = live;
-    strlcpy(e.gameId, gameId, sizeof(e.gameId));
-    strlcpy(e.awayAbbr, away, sizeof(e.awayAbbr));
-    strlcpy(e.homeAbbr, home, sizeof(e.homeAbbr));
-    e.awayScore = aScr;
-    e.homeScore = hScr;
-    e.occupiedBases = 0;
-    e.outs = 0;
-    e.topInning = false;
-    strlcpy(e.periodStr, per, sizeof(e.periodStr));
-    strlcpy(e.clockOrStartStr, clkOrStart, sizeof(e.clockOrStartStr));
-    strlcpy(e.awayLogoUrl, awayLogo, sizeof(e.awayLogoUrl));
-    strlcpy(e.homeLogoUrl, homeLogo, sizeof(e.homeLogoUrl));
-    strlcpy(e.homeCity, homeCity, sizeof(e.homeCity));
-    (*cnt)++;
-}
-
-void collectEspnLeagueEvents(const char* league, const char* url, SportsFeedEntry* arr, int* cnt) {
-    if (WiFi.status() != WL_CONNECTED || *cnt >= MAX_DAILY_EVENTS) return;
+// GETs a URL and parses the JSON body. When a filter is given, only those fields are kept.
+static bool fetchJson(const String& url, JsonDocument& doc, const JsonDocument* filter,
+                      const char* label, const char* userAgent = DEFAULT_USER_AGENT) {
+    if (WiFi.status() != WL_CONNECTED) return false;
     WiFiClientSecure client;
     client.setInsecure();
     HTTPClient http;
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-
-    String requestUrl(url);
-    struct tm localNow;
-    if (getLocalTime(&localNow, 10)) {
-        char dateParam[20];
-        snprintf(dateParam, sizeof(dateParam), "%sdates=%04d%02d%02d", strchr(url, '?') ? "&" : "?",
-                 localNow.tm_year + 1900, localNow.tm_mon + 1, localNow.tm_mday);
-        requestUrl += dateParam;
+    if (!http.begin(client, url)) {
+        Serial.printf("%s http.begin() failed\n", label);
+        return false;
     }
-    if (!http.begin(client, requestUrl)) return;
-    http.addHeader("User-Agent", "ESP32S3");
+    http.addHeader("User-Agent", userAgent);
     http.addHeader("Accept-Encoding", "identity");
     int code = http.GET();
     if (code != HTTP_CODE_OK) {
-        Serial.printf("%s HTTP code: %d\n", league, code);
+        Serial.printf("%s HTTP code: %d\n", label, code);
         http.end();
-        return;
+        return false;
     }
     String payload = http.getString();
     http.end();
+    DeserializationError err = filter
+        ? deserializeJson(doc, payload, DeserializationOption::Filter(filter->as<JsonVariantConst>()),
+                          DeserializationOption::NestingLimit(25))
+        : deserializeJson(doc, payload, DeserializationOption::NestingLimit(25));
+    if (err) {
+        Serial.printf("%s JSON error: %s\n", label, err.c_str());
+        return false;
+    }
+    return true;
+}
+
+// Appends ?dates=YYYYMMDD (or &dates=...) for today's local date.
+static bool appendTodayDateParam(String& url) {
+    struct tm localNow;
+    if (!getLocalTime(&localNow, 10)) return false;
+    char param[20];
+    snprintf(param, sizeof(param), "%cdates=%04d%02d%02d", url.indexOf('?') >= 0 ? '&' : '?',
+             localNow.tm_year + 1900, localNow.tm_mon + 1, localNow.tm_mday);
+    url += param;
+    return true;
+}
+
+static void fetchNhlGames() {
+    JsonDocument filter;
+    filter["games"][0]["gameState"] = true;
+    filter["games"][0]["id"] = true;
+    filter["games"][0]["period"] = true;
+    filter["games"][0]["periodDescriptor"]["periodType"] = true;
+    filter["games"][0]["clock"]["timeRemaining"] = true;
+    filter["games"][0]["clock"]["inIntermission"] = true;
+    filter["games"][0]["startTimeUTC"] = true;
+    filter["games"][0]["awayTeam"]["abbrev"] = true;
+    filter["games"][0]["awayTeam"]["logo"] = true;
+    filter["games"][0]["awayTeam"]["score"] = true;
+    filter["games"][0]["awayTeam"]["sog"] = true;
+    filter["games"][0]["homeTeam"]["abbrev"] = true;
+    filter["games"][0]["homeTeam"]["logo"] = true;
+    filter["games"][0]["homeTeam"]["score"] = true;
+    filter["games"][0]["homeTeam"]["sog"] = true;
+
+    JsonDocument doc;
+    if (!fetchJson("https://api-web.nhle.com/v1/score/now", doc, &filter, "NHL")) return;
+
+    int countBefore = upperGameCount;
+    for (JsonObject g : doc["games"].as<JsonArray>()) {
+        if (upperGameCount >= MAX_UPPER_GAMES) break;
+        const char* st = g["gameState"] | "";
+        bool live = strcmp(st, "LIVE") == 0 || strcmp(st, "CRIT") == 0;
+        bool pre = strcmp(st, "FUT") == 0 || strcmp(st, "PRE") == 0;
+        bool final = strcmp(st, "OFF") == 0 || strcmp(st, "FINAL") == 0;
+        if (!live && !pre && !final) continue;
+
+        UpperGameItem item = {};
+        item.sport = SPORT_UPPER_NHL;
+        item.isLive = live;
+        item.isFinal = final;
+        snprintf(item.gameId, sizeof(item.gameId), "%u", (unsigned)(g["id"] | 0));
+        strlcpy(item.awayAbbr, g["awayTeam"]["abbrev"] | "AWY", sizeof(item.awayAbbr));
+        strlcpy(item.homeAbbr, g["homeTeam"]["abbrev"] | "HME", sizeof(item.homeAbbr));
+        strlcpy(item.awayLogoUrl, g["awayTeam"]["logo"] | "", sizeof(item.awayLogoUrl));
+        strlcpy(item.homeLogoUrl, g["homeTeam"]["logo"] | "", sizeof(item.homeLogoUrl));
+        item.awayScore = g["awayTeam"]["score"] | 0;
+        item.homeScore = g["homeTeam"]["score"] | 0;
+
+        int period = g["period"] | 1;
+        const char* periodType = g["periodDescriptor"]["periodType"] | "";
+        if (final) {
+            bool overtime = period >= 4 || strcmp(periodType, "SO") == 0;
+            strlcpy(item.periodStr, overtime ? "OT" : "FINAL", sizeof(item.periodStr));
+            strlcpy(item.clockOrStartStr, "FINAL", sizeof(item.clockOrStartStr));
+            strlcpy(item.detailStr, "NHL FINAL", sizeof(item.detailStr));
+        } else if (live) {
+            if (strcmp(periodType, "SO") == 0 || period >= 5) strlcpy(item.periodStr, "SO", sizeof(item.periodStr));
+            else if (period == 4) strlcpy(item.periodStr, "OT", sizeof(item.periodStr));
+            else snprintf(item.periodStr, sizeof(item.periodStr), "P%d", period);
+
+            if (g["clock"]["inIntermission"] | false)
+                strlcpy(item.clockOrStartStr, "INT", sizeof(item.clockOrStartStr));
+            else
+                strlcpy(item.clockOrStartStr, g["clock"]["timeRemaining"] | "00:00", sizeof(item.clockOrStartStr));
+            snprintf(item.detailStr, sizeof(item.detailStr), "SOG %d-%d",
+                     (int)(g["awayTeam"]["sog"] | 0), (int)(g["homeTeam"]["sog"] | 0));
+        } else {
+            strlcpy(item.periodStr, "PRE", sizeof(item.periodStr));
+            formatLocalStartFromIsoUtc(g["startTimeUTC"] | "", item.clockOrStartStr, sizeof(item.clockOrStartStr));
+            strlcpy(item.detailStr, "NHL PREGAME", sizeof(item.detailStr));
+        }
+        upperGames[upperGameCount++] = item;
+    }
+    Serial.printf("NHL games added: %d\n", upperGameCount - countBefore);
+}
+
+// Parses one ESPN scoreboard (NFL, NBA or MLB) for today's local date into upperGames.
+static void fetchEspnLeague(UpperSportType sport, const char* sportPath) {
+    if (upperGameCount >= MAX_UPPER_GAMES) return;
+    const char* league = leagueName(sport);
+    String url = String("https://site.api.espn.com/apis/site/v2/sports/") + sportPath + "/scoreboard";
+    if (!appendTodayDateParam(url))
+        Serial.printf("%s date unavailable; scoreboard may include other days\n", league);
 
     JsonDocument filter;
     filter["events"][0]["date"] = true;
     filter["events"][0]["id"] = true;
     filter["events"][0]["status"]["type"]["state"] = true;
-    filter["events"][0]["status"]["period"] = true;
-    filter["events"][0]["status"]["displayClock"] = true;
     filter["events"][0]["status"]["type"]["shortDetail"] = true;
     filter["events"][0]["status"]["type"]["detail"] = true;
+    filter["events"][0]["status"]["period"] = true;
+    filter["events"][0]["status"]["displayClock"] = true;
     filter["events"][0]["competitions"][0]["competitors"][0]["homeAway"] = true;
     filter["events"][0]["competitions"][0]["competitors"][0]["score"] = true;
+    filter["events"][0]["competitions"][0]["competitors"][0]["team"]["id"] = true;
     filter["events"][0]["competitions"][0]["competitors"][0]["team"]["abbreviation"] = true;
-    filter["events"][0]["competitions"][0]["competitors"][0]["team"]["location"] = true;
     filter["events"][0]["competitions"][0]["competitors"][0]["team"]["logo"] = true;
     filter["events"][0]["competitions"][0]["competitors"][0]["team"]["logos"][0]["href"] = true;
-    filter["events"][0]["competitions"][0]["venue"]["address"]["city"] = true;
+    filter["events"][0]["competitions"][0]["situation"]["possession"] = true;
+    filter["events"][0]["competitions"][0]["situation"]["downDistanceText"] = true;
+    filter["events"][0]["competitions"][0]["situation"]["down"] = true;
+    filter["events"][0]["competitions"][0]["situation"]["yardsToGo"] = true;
     filter["events"][0]["competitions"][0]["situation"]["outs"] = true;
     filter["events"][0]["competitions"][0]["situation"]["onFirst"] = true;
     filter["events"][0]["competitions"][0]["situation"]["onSecond"] = true;
     filter["events"][0]["competitions"][0]["situation"]["onThird"] = true;
 
     JsonDocument doc;
-    if (deserializeJson(doc, payload, DeserializationOption::Filter(filter), DeserializationOption::NestingLimit(25))) return;
+    if (!fetchJson(url, doc, &filter, league)) return;
 
-    JsonArray evArr = doc["events"].as<JsonArray>();
-    for (JsonObject ev : evArr) {
-        if (*cnt >= MAX_DAILY_EVENTS) break;
+    int countBefore = upperGameCount;
+    for (JsonObject ev : doc["events"].as<JsonArray>()) {
+        if (upperGameCount >= MAX_UPPER_GAMES) break;
         const char* st = ev["status"]["type"]["state"] | "";
-        bool live = (strcmp(st, "in") == 0);
-        bool pre  = (strcmp(st, "pre") == 0);
-        bool final = (strcmp(st, "post") == 0);
+        bool live = strcmp(st, "in") == 0;
+        bool pre = strcmp(st, "pre") == 0;
+        bool final = strcmp(st, "post") == 0;
         if (!live && !pre && !final) continue;
 
-        char awy[6] = "AWY";
-        char hme[6] = "HME";
-        int aScr = 0;
-        int hScr = 0;
-        char awayLogo[180] = "";
-        char homeLogo[180] = "";
-        char homeCity[32] = "";
+        JsonObject comp = ev["competitions"][0];
+        if (comp.isNull()) continue;
+        JsonObject sit = comp["situation"];
+        const char* possessionTeamId = sit["possession"] | "";
 
-        JsonArray cArr = ev["competitions"].as<JsonArray>();
-        if (cArr.size() == 0) continue;
-        const char* venueCity = cArr[0]["venue"]["address"]["city"] | "";
-        JsonArray compArr = cArr[0]["competitors"].as<JsonArray>();
+        UpperGameItem item = {};
+        item.sport = sport;
+        item.isLive = live;
+        item.isFinal = final;
+        strlcpy(item.gameId, ev["id"] | "", sizeof(item.gameId));
+        strlcpy(item.awayAbbr, "AWY", sizeof(item.awayAbbr));
+        strlcpy(item.homeAbbr, "HME", sizeof(item.homeAbbr));
 
-        for (JsonObject c : compArr) {
+        JsonArray competitors = comp["competitors"];
+        for (JsonObject c : competitors) {
             const char* side = c["homeAway"] | "";
-            const char* ab   = c["team"]["abbreviation"] | "";
+            bool away = strcmp(side, "away") == 0;
+            if (!away && strcmp(side, "home") != 0) continue;
+            const char* abbr = c["team"]["abbreviation"] | "";
             const char* logo = c["team"]["logo"] | "";
             if (!logo[0]) logo = c["team"]["logos"][0]["href"] | "";
-            int sc = atoi(c["score"] | "0");
-            if (strcmp(side, "away") == 0) {
-                strlcpy(awy, ab, sizeof(awy));
-                strlcpy(awayLogo, logo, sizeof(awayLogo));
-                aScr = sc;
-            } else if (strcmp(side, "home") == 0) {
-                strlcpy(hme, ab, sizeof(hme));
-                strlcpy(homeLogo, logo, sizeof(homeLogo));
-                strlcpy(homeCity, venueCity[0] ? venueCity : (c["team"]["location"] | ""), sizeof(homeCity));
-                hScr = sc;
+            char fallbackLogoUrl[180];
+            if (!logo[0]) {
+                makeTeamLogoUrl(sport, abbr, fallbackLogoUrl, sizeof(fallbackLogoUrl));
+                logo = fallbackLogoUrl;
             }
+            const char* teamId = c["team"]["id"] | "";
+            bool hasBall = live && possessionTeamId[0] && strcmp(possessionTeamId, teamId) == 0;
+            int score = atoi(c["score"] | "0");
+
+            if (abbr[0]) strlcpy(away ? item.awayAbbr : item.homeAbbr, abbr, sizeof(item.awayAbbr));
+            strlcpy(away ? item.awayLogoUrl : item.homeLogoUrl, logo, sizeof(item.awayLogoUrl));
+            (away ? item.awayScore : item.homeScore) = score;
+            (away ? item.awayPossession : item.homePossession) = hasBall;
         }
 
+        int period = ev["status"]["period"] | (final ? 4 : 1);
+        const char* statusShort = ev["status"]["type"]["shortDetail"] | "";
+        const char* statusDetail = ev["status"]["type"]["detail"] | "";
         if (final) {
-            char perBuf[8];
-            int finalPeriod = ev["status"]["period"] | 4;
-            strlcpy(perBuf, (strcmp(league, "NBA") == 0 && finalPeriod > 4) ? "OT" : "FINAL", sizeof(perBuf));
-            addSportsFeedEntry(arr, cnt, league, false, awy, hme, aScr, hScr, perBuf, "FINAL", awayLogo, homeLogo, homeCity, ev["id"] | "");
+            bool overtime = sport != SPORT_UPPER_MLB && period > 4;
+            strlcpy(item.periodStr, overtime ? "OT" : "FINAL", sizeof(item.periodStr));
+            strlcpy(item.clockOrStartStr, "FINAL", sizeof(item.clockOrStartStr));
+            snprintf(item.detailStr, sizeof(item.detailStr), "%s FINAL", league);
+        } else if (live && sport == SPORT_UPPER_MLB) {
+            snprintf(item.periodStr, sizeof(item.periodStr), "I%d", period);
+            const char* inningText = statusShort[0] ? statusShort : (statusDetail[0] ? statusDetail : "LIVE");
+            strlcpy(item.clockOrStartStr, inningText, sizeof(item.clockOrStartStr));
+            item.topInning = strncmp(inningText, "Top", 3) == 0;
+            item.outs = sit["outs"] | 0;
+            if (!sit["onFirst"].isNull()) item.occupiedBases |= 0x01;
+            if (!sit["onSecond"].isNull()) item.occupiedBases |= 0x02;
+            if (!sit["onThird"].isNull()) item.occupiedBases |= 0x04;
+            strlcpy(item.detailStr, "MLB LIVE", sizeof(item.detailStr));
         } else if (live) {
-            int p = ev["status"]["period"] | 1;
-            char perBuf[8];
-            if (strcmp(league, "MLB") == 0) snprintf(perBuf, sizeof(perBuf), "I%d", p);
-            else if (p > 4) strlcpy(perBuf, "OT", sizeof(perBuf));
-            else snprintf(perBuf, sizeof(perBuf), "Q%d", p);
-            const char* clockText = ev["status"]["displayClock"] | "0:00";
-            if (strcmp(league, "NBA") == 0) {
-                const char* statusShort = ev["status"]["type"]["shortDetail"] | "";
-                const char* statusDetail = ev["status"]["type"]["detail"] | "";
-                if (containsIgnoreCase(statusShort, "half") || containsIgnoreCase(statusDetail, "half"))
-                    clockText = "HALF";
-            }
-            if (strcmp(league, "MLB") == 0) {
-                clockText = ev["status"]["type"]["shortDetail"] | "";
-                if (!clockText[0]) clockText = ev["status"]["type"]["detail"] | "LIVE";
-            }
-            addSportsFeedEntry(arr, cnt, league, true, awy, hme, aScr, hScr, perBuf, clockText, awayLogo, homeLogo, homeCity, ev["id"] | "");
-            if (strcmp(league, "MLB") == 0) {
-                JsonObject situation = cArr[0]["situation"];
-                SportsFeedEntry& entry = arr[*cnt - 1];
-                entry.outs = situation["outs"] | 0;
-                entry.topInning = strncmp(clockText, "Top", 3) == 0;
-                if (!(situation["onFirst"].isNull())) entry.occupiedBases |= 0x01;
-                if (!(situation["onSecond"].isNull())) entry.occupiedBases |= 0x02;
-                if (!(situation["onThird"].isNull())) entry.occupiedBases |= 0x04;
+            if (period > 4) strlcpy(item.periodStr, "OT", sizeof(item.periodStr));
+            else snprintf(item.periodStr, sizeof(item.periodStr), "Q%d", period);
+            if (containsIgnoreCase(statusShort, "half") || containsIgnoreCase(statusDetail, "half"))
+                strlcpy(item.clockOrStartStr, "HALF", sizeof(item.clockOrStartStr));
+            else
+                strlcpy(item.clockOrStartStr, ev["status"]["displayClock"] | "0:00", sizeof(item.clockOrStartStr));
+
+            int down = sit["down"] | 0;
+            int yardsToGo = sit["yardsToGo"] | -1;
+            if (sport != SPORT_UPPER_NFL) {
+                snprintf(item.detailStr, sizeof(item.detailStr), "%s LIVE", league);
+            } else if (down > 0 && yardsToGo >= 0) {
+                const char* ordinal = down == 1 ? "ST" : down == 2 ? "ND" : down == 3 ? "RD" : "TH";
+                snprintf(item.detailStr, sizeof(item.detailStr), "%d%s & %d", down, ordinal, yardsToGo);
+            } else {
+                char downDistance[24];
+                strlcpy(downDistance, sit["downDistanceText"] | "NFL LIVE", sizeof(downDistance));
+                char* fieldPosition = strstr(downDistance, " at ");
+                if (!fieldPosition) fieldPosition = strstr(downDistance, " AT ");
+                if (fieldPosition) *fieldPosition = '\0';
+                strlcpy(item.detailStr, downDistance, sizeof(item.detailStr));
             }
         } else {
-            char startBuf[10];
-            formatLocalStartFromIsoUtc(ev["date"] | "", startBuf, sizeof(startBuf));
-            addSportsFeedEntry(arr, cnt, league, false, awy, hme, 0, 0, "PRE", startBuf, awayLogo, homeLogo, homeCity, ev["id"] | "");
+            const char* startIso = ev["date"] | "";
+            strlcpy(item.periodStr, "PRE", sizeof(item.periodStr));
+            formatLocalStartFromIsoUtc(startIso, item.clockOrStartStr, sizeof(item.clockOrStartStr));
+            formatLocalDayFromIsoUtc(startIso, item.startDayStr, sizeof(item.startDayStr));
+            snprintf(item.detailStr, sizeof(item.detailStr), "%s PREGAME", league);
         }
-    }
-}
-
-void fetchAdditionalSports() {
-    static SportsFeedEntry entries[MAX_DAILY_EVENTS];
-    int count = 0;
-
-    // Include NHL & NFL already parsed for upper screen
-    for (int i = 0; i < upperGameCount && count < MAX_DAILY_EVENTS; i++) {
-        const UpperGameItem& u = upperGames[i];
-        const char* lg = (u.sport == SPORT_UPPER_NHL) ? "NHL" : "NFL";
-        addSportsFeedEntry(entries, &count, lg, u.isLive, u.awayAbbr, u.homeAbbr,
-                       u.awayScore, u.homeScore, u.periodStr, u.clockOrStartStr, u.awayLogoUrl, u.homeLogoUrl, u.homeCity, u.gameId);
-    }
-
-    const int additionalStart = count;
-    collectEspnLeagueEvents("NBA", "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard", entries, &count);
-    collectEspnLeagueEvents("MLB", "https://site.api.espn.com/apis/site/v2/sports/baseball/mlb/scoreboard", entries, &count);
-
-    for (int i = additionalStart; i < count && upperGameCount < MAX_UPPER_GAMES; i++) {
-        UpperGameItem item = {};
-        item.sport = strcmp(entries[i].league, "NBA") == 0 ? SPORT_UPPER_NBA : SPORT_UPPER_MLB;
-        item.isLive = entries[i].isLive;
-        item.isFinal = strcmp(entries[i].periodStr, "FINAL") == 0 || strcmp(entries[i].periodStr, "OT") == 0;
-        strlcpy(item.gameId, entries[i].gameId, sizeof(item.gameId));
-        strlcpy(item.awayAbbr, entries[i].awayAbbr, sizeof(item.awayAbbr));
-        strlcpy(item.homeAbbr, entries[i].homeAbbr, sizeof(item.homeAbbr));
-        item.awayScore = entries[i].awayScore;
-        item.homeScore = entries[i].homeScore;
-        strlcpy(item.periodStr, entries[i].periodStr, sizeof(item.periodStr));
-        strlcpy(item.clockOrStartStr, entries[i].clockOrStartStr, sizeof(item.clockOrStartStr));
-        strlcpy(item.awayLogoUrl, entries[i].awayLogoUrl, sizeof(item.awayLogoUrl));
-        strlcpy(item.homeLogoUrl, entries[i].homeLogoUrl, sizeof(item.homeLogoUrl));
-        strlcpy(item.homeCity, entries[i].homeCity, sizeof(item.homeCity));
-        item.occupiedBases = entries[i].occupiedBases;
-        item.outs = entries[i].outs;
-        item.topInning = entries[i].topInning;
-        snprintf(item.detailStr, sizeof(item.detailStr), "%s %s", entries[i].league,
-                 item.isFinal ? "FINAL" : item.isLive ? "LIVE" : "PREGAME");
         upperGames[upperGameCount++] = item;
     }
-    Serial.printf("Today's sports screens -> %d events\n", upperGameCount);
+    Serial.printf("%s games added: %d\n", league, upperGameCount - countBefore);
 }
 
-void fetchF1Leaderboard() {
-    if (WiFi.status() != WL_CONNECTED) return;
-    WiFiClientSecure client;
-    client.setInsecure();
-    HTTPClient http;
+static void fetchF1Leaderboard() {
     String url = "https://site.api.espn.com/apis/site/v2/sports/racing/f1/scoreboard";
-    struct tm now;
-    if (getLocalTime(&now, 10)) {
-        char dateParam[24];
-        snprintf(dateParam, sizeof(dateParam), "?dates=%04d%02d%02d", now.tm_year + 1900, now.tm_mon + 1, now.tm_mday);
-        url += dateParam;
-    }
-    if (!http.begin(client, url)) return;
-    http.addHeader("User-Agent", "ESP32S3");
-    int code = http.GET();
-    if (code != HTTP_CODE_OK) { http.end(); return; }
+    appendTodayDateParam(url);
+
     JsonDocument filter;
     filter["events"][0]["name"] = true;
     filter["events"][0]["status"]["type"]["state"] = true;
@@ -1056,23 +796,22 @@ void fetchF1Leaderboard() {
     filter["events"][0]["competitions"][0]["competitors"][0]["team"]["displayName"] = true;
     filter["events"][0]["competitions"][0]["competitors"][0]["score"] = true;
     filter["events"][0]["competitions"][0]["competitors"][0]["status"]["position"]["displayName"] = true;
+
     JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, http.getString(), DeserializationOption::Filter(filter), DeserializationOption::NestingLimit(25));
-    http.end();
-    if (err) return;
+    if (!fetchJson(url, doc, &filter, "F1")) return;
+
     JsonArray events = doc["events"].as<JsonArray>();
     f1RowCount = 0;
     if (events.size() == 0) return;
     JsonObject selectedEvent = events[0];
     for (JsonObject event : events) {
-        const char* state = event["status"]["type"]["state"] | "";
-        if (strcmp(state, "in") == 0) { selectedEvent = event; break; }
+        if (strcmp(event["status"]["type"]["state"] | "", "in") == 0) { selectedEvent = event; break; }
     }
-    JsonArray competitors = selectedEvent["competitions"][0]["competitors"].as<JsonArray>();
+    JsonArray competitors = selectedEvent["competitions"][0]["competitors"];
     for (JsonObject c : competitors) {
         if (f1RowCount >= 3) break;
-        const char* name = c["athlete"]["displayName"] | nullptr;
-        if (!name || !name[0]) name = c["team"]["displayName"] | "DRIVER";
+        const char* name = c["athlete"]["displayName"] | "";
+        if (!name[0]) name = c["team"]["displayName"] | "DRIVER";
         const char* score = c["score"] | "-";
         const char* position = c["status"]["position"]["displayName"] | "";
         snprintf(f1Rows[f1RowCount], sizeof(f1Rows[f1RowCount]), "%s %.10s %s", position, name, score);
@@ -1087,158 +826,29 @@ void fetchF1Leaderboard() {
     }
 }
 
-void drawBaseDiamond(uint8_t occupiedBases) {
-    uint16_t baseOff = dma_display->color565(100, 100, 100);
-    uint16_t baseOn = dma_display->color565(255, 215, 0);
-    const int cx = 56, cy = 22, half = 4;
-    dma_display->drawLine(cx, cy - half, cx + half, cy, baseOff);
-    dma_display->drawLine(cx + half, cy, cx, cy + half, baseOff);
-    dma_display->drawLine(cx, cy + half, cx - half, cy, baseOff);
-    dma_display->drawLine(cx - half, cy, cx, cy - half, baseOff);
-    const int bx[3] = {cx + half, cx, cx - half};
-    const int by[3] = {cy, cy - half, cy};
-    const uint8_t mask[3] = {0x01, 0x02, 0x04};
-    for (int i = 0; i < 3; i++) {
-        uint16_t color = (occupiedBases & mask[i]) ? baseOn : baseOff;
-        dma_display->fillRect(bx[i] - 1, by[i] - 1, 3, 3, color);
+// Rebuilds the sports rotation in display order: NHL, NFL, NBA, MLB, F1.
+// If Wi-Fi is down the previous games are kept.
+void fetchSportsGames() {
+    if (WiFi.status() != WL_CONNECTED) {
+        Serial.println("Sports fetch skipped: WiFi not connected");
+        return;
     }
+    upperGameCount = 0;
+    fetchNhlGames();
+    fetchEspnLeague(SPORT_UPPER_NFL, "football/nfl");
+    fetchEspnLeague(SPORT_UPPER_NBA, "basketball/nba");
+    fetchEspnLeague(SPORT_UPPER_MLB, "baseball/mlb");
+    fetchF1Leaderboard();
+    upperGameIndex = upperGameCount > 0 ? upperGameIndex % upperGameCount : 0;
+    Serial.printf("Today's sports screens -> %d events\n", upperGameCount);
 }
 
-void drawBasketballGameScreen(const UpperGameItem& g) {
-    uint16_t white = dma_display->color565(240, 240, 240);
-    uint16_t gold = dma_display->color565(255, 205, 25);
-    uint16_t border = dma_display->color565(120, 135, 155);
-    dma_display->drawRect(0, 0, 64, 32, border);
-    dma_display->drawFastHLine(1, 10, 62, border);
-    dma_display->drawFastHLine(1, 20, 62, border);
-
-    drawGameTeamMark(2, 1, g, true);
-    drawTeamAbbrBadge(12, 1, g.sport, g.awayAbbr);
-    drawGameTeamMark(2, 11, g, false);
-    drawTeamAbbrBadge(12, 11, g.sport, g.homeAbbr);
-
-    if (g.isLive || g.isFinal) {
-        char away[6], home[6];
-        snprintf(away, sizeof(away), "%d", g.awayScore);
-        snprintf(home, sizeof(home), "%d", g.homeScore);
-        dma_display->setTextColor(gold);
-        dma_display->setCursor(45, 1);
-        dma_display->print(away);
-        dma_display->setCursor(45, 11);
-        dma_display->print(home);
-    }
-
-    dma_display->setTextColor(white);
-    dma_display->setCursor(3, 22);
-    if (g.isFinal) dma_display->print("FINAL");
-    else if (g.isLive) {
-        dma_display->print(g.periodStr);
-        dma_display->print(" ");
-        dma_display->print(g.clockOrStartStr);
-    } else {
-        dma_display->print("VS ");
-        dma_display->print(g.clockOrStartStr);
-    }
-}
-
-void drawBaseballGameScreen(const UpperGameItem& g) {
-    uint16_t white = dma_display->color565(240, 240, 240);
-    uint16_t gold = dma_display->color565(255, 205, 25);
-    uint16_t border = dma_display->color565(90, 100, 115);
-    dma_display->drawFastHLine(0, 10, 64, border);
-    dma_display->drawFastHLine(0, 20, 64, border);
-
-    drawGameTeamMark(1, 1, g, true);
-    drawTeamAbbrBadge(10, 1, g.sport, g.awayAbbr);
-    drawGameTeamMark(1, 11, g, false);
-    drawTeamAbbrBadge(10, 11, g.sport, g.homeAbbr);
-
-    if (g.isLive || g.isFinal) {
-        char away[6], home[6];
-        snprintf(away, sizeof(away), "%d", g.awayScore);
-        snprintf(home, sizeof(home), "%d", g.homeScore);
-        dma_display->setTextColor(gold);
-        dma_display->setCursor(31, 1);
-        dma_display->print(away);
-        dma_display->setCursor(31, 11);
-        dma_display->print(home);
-    } else {
-        dma_display->setTextColor(white);
-        dma_display->setCursor(31, 1);
-        dma_display->print("VS");
-    }
-
-    dma_display->setTextColor(g.isLive ? gold : white);
-    dma_display->setCursor(0, 22);
-    if (g.isFinal) dma_display->print("FINAL");
-    else if (g.isLive) {
-        dma_display->print(g.topInning ? "TOP " : "BOT ");
-        dma_display->print(g.periodStr[1] ? g.periodStr + 1 : "1");
-        dma_display->setCursor(34, 22);
-        dma_display->printf("%dO", g.outs);
-        drawBaseDiamond(g.occupiedBases);
-    } else {
-        dma_display->print("PRE ");
-        dma_display->print(g.clockOrStartStr);
-    }
-}
-
-void drawNflGameScreen(const UpperGameItem& g) {
-    uint16_t white = dma_display->color565(245, 245, 245);
-    uint16_t awayColor = dma_display->color565(getTeamVisualStyle(SPORT_UPPER_NFL, g.awayAbbr).r1,
-                                                getTeamVisualStyle(SPORT_UPPER_NFL, g.awayAbbr).g1,
-                                                getTeamVisualStyle(SPORT_UPPER_NFL, g.awayAbbr).b1);
-    uint16_t homeColor = dma_display->color565(getTeamVisualStyle(SPORT_UPPER_NFL, g.homeAbbr).r1,
-                                                getTeamVisualStyle(SPORT_UPPER_NFL, g.homeAbbr).g1,
-                                                getTeamVisualStyle(SPORT_UPPER_NFL, g.homeAbbr).b1);
-    bool awayLoaded = cachedTeamLogoMatches(g, true);
-    bool homeLoaded = cachedTeamLogoMatches(g, false);
-    if (awayLoaded) drawCachedTeamLogo(3, 0, cachedAwayLogo);
-    else drawTeamCrest8x8(9, 4, g.sport, g.awayAbbr);
-    if (homeLoaded) drawCachedTeamLogo(41, 0, cachedHomeLogo);
-    else drawTeamCrest8x8(47, 4, g.sport, g.homeAbbr);
-
-    dma_display->setTextSize(1);
-    char footer[20];
-    if (g.isLive || g.isFinal) {
-        char awayLine[12], homeLine[12];
-        snprintf(awayLine, sizeof(awayLine), "%s %d", g.awayAbbr, g.awayScore);
-        snprintf(homeLine, sizeof(homeLine), "%s %d", g.homeAbbr, g.homeScore);
-        dma_display->setTextColor(awayColor);
-        dma_display->setCursor(1, 18);
-        dma_display->print(awayLine);
-        dma_display->setTextColor(homeColor);
-        dma_display->setCursor(max(0, 64 - (int)strlen(homeLine) * 6), 18);
-        dma_display->print(homeLine);
-        if (g.isFinal) strlcpy(footer, "FINAL", sizeof(footer));
-        else snprintf(footer, sizeof(footer), "%s %s", g.periodStr, g.clockOrStartStr);
-    } else {
-        dma_display->setTextColor(awayColor);
-        dma_display->setCursor(7, 18);
-        dma_display->print(g.awayAbbr);
-        dma_display->setTextColor(white);
-        dma_display->setCursor(28, 18);
-        dma_display->print("VS");
-        dma_display->setTextColor(homeColor);
-        dma_display->setCursor(42, 18);
-        dma_display->print(g.homeAbbr);
-        snprintf(footer, sizeof(footer), "%s %s", g.startDayStr[0] ? g.startDayStr : "NFL", g.clockOrStartStr);
-    }
-    int textWidth = strlen(footer) * 6;
-    dma_display->setTextColor(white);
-    dma_display->setCursor(max(0, (64 - textWidth) / 2), 26);
-    dma_display->print(footer);
-}
-
-void drawCenteredGameLine(const char* text, int y, uint16_t color) {
+void drawCenteredText(const char* text, int y, uint16_t color) {
     int width = (int)strlen(text) * 6;
     dma_display->setTextColor(color);
-    dma_display->setCursor(max(0, (64 - width) / 2), y);
+    dma_display->setCursor(max(0, (PANEL_RES_X - width) / 2), y);
     dma_display->print(text);
 }
-
-const char* weatherLabel(int code);
-bool getHomeTeamTemperature(const char* city, int& temperatureC);
 
 void drawTeamGameScreen(const UpperGameItem& g) {
     uint16_t white = dma_display->color565(245, 245, 245);
@@ -1261,33 +871,33 @@ void drawTeamGameScreen(const UpperGameItem& g) {
     dma_display->print(g.homeAbbr);
 
     if (!g.isLive && !g.isFinal) {
-        drawCenteredGameLine(g.clockOrStartStr, 8, white);
+        drawCenteredText(g.clockOrStartStr, 8, white);
         const char* eventText = g.sport == SPORT_UPPER_NFL ? "KICK OFF" :
                                 g.sport == SPORT_UPPER_NHL ? "PUCK DROP" :
                                 g.sport == SPORT_UPPER_NBA ? "TIP OFF" : "1ST PITCH";
-        drawCenteredGameLine(eventText, 16, white);
+        drawCenteredText(eventText, 16, white);
     } else {
         char scoreLine[16];
         snprintf(scoreLine, sizeof(scoreLine), "%d - %d", g.awayScore, g.homeScore);
-        drawCenteredGameLine(scoreLine, 8, gold);
+        drawCenteredText(scoreLine, 8, gold);
         if (g.isLive && g.sport == SPORT_UPPER_NFL) {
             if (g.awayPossession) drawFootballPossessionIcon(4, 10);
             else if (g.homePossession) drawFootballPossessionIcon(57, 10);
         }
         if (g.isFinal) {
-            drawCenteredGameLine(strcmp(g.periodStr, "OT") == 0 ? "FINAL -OT" : "FINAL", 16, white);
+            drawCenteredText(strcmp(g.periodStr, "OT") == 0 ? "FINAL -OT" : "FINAL", 16, white);
         } else if (g.sport == SPORT_UPPER_MLB) {
             char inningLine[16];
             snprintf(inningLine, sizeof(inningLine), "%s %s", g.topInning ? "TOP" : "BOT",
                      g.periodStr[1] ? g.periodStr + 1 : "1");
-            drawCenteredGameLine(inningLine, 16, gold);
+            drawCenteredText(inningLine, 16, gold);
         } else {
             if (strcmp(g.clockOrStartStr, "HALF") == 0 || strcmp(g.clockOrStartStr, "INT") == 0) {
-                drawCenteredGameLine(g.clockOrStartStr, 16, gold);
+                drawCenteredText(g.clockOrStartStr, 16, gold);
             } else {
                 char timerLine[20];
                 snprintf(timerLine, sizeof(timerLine), "%s %s", g.periodStr, g.clockOrStartStr);
-                drawCenteredGameLine(timerLine, 16, gold);
+                drawCenteredText(timerLine, 16, gold);
             }
         }
     }
@@ -1353,31 +963,12 @@ void updateFinalGameLifecycle() {
 }
 
 static bool fetchStockQuote(const char* symbol, double& price) {
-    if (WiFi.status() != WL_CONNECTED) return false;
-    WiFiClientSecure client;
-    client.setInsecure();
-    HTTPClient http;
-    http.setTimeout(5000);
-    char url[180];
+    char url[120];
     snprintf(url, sizeof(url), "https://query1.finance.yahoo.com/v8/finance/chart/%s?range=1d&interval=1d", symbol);
-    if (!http.begin(client, url)) return false;
-    http.addHeader("User-Agent", "Mozilla/5.0 (ESP32-S3; sports-weather-display)");
-    int code = http.GET();
-    if (code != HTTP_CODE_OK) {
-        Serial.printf("%s quote HTTP code: %d\n", symbol, code);
-        http.end();
-        return false;
-    }
-
     JsonDocument filter;
     filter["chart"]["result"][0]["meta"]["regularMarketPrice"] = true;
     JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
-    http.end();
-    if (err) {
-        Serial.printf("%s quote JSON error: %s\n", symbol, err.c_str());
-        return false;
-    }
+    if (!fetchJson(url, doc, &filter, symbol, "Mozilla/5.0 (ESP32-S3; sports-weather-display)")) return false;
     JsonVariantConst value = doc["chart"]["result"][0]["meta"]["regularMarketPrice"];
     if (value.isNull()) return false;
     price = value.as<double>();
@@ -1413,11 +1004,8 @@ void buildSportsTicker() {
         const FinalGameRecord& record = finalGameRecords[i];
         if (now < record.firstFinalSeenAt || now - record.firstFinalSeenAt < FINAL_SCREEN_DURATION_SECONDS ||
             !hasSportsTicker(record.sport)) continue;
-        const char* league = record.sport == SPORT_UPPER_NFL ? "NFL" :
-                             record.sport == SPORT_UPPER_NHL ? "NHL" :
-                             record.sport == SPORT_UPPER_NBA ? "NBA" : "MLB";
         char event[96];
-        snprintf(event, sizeof(event), " | %s %s %d vs %s %d %s", league,
+        snprintf(event, sizeof(event), " | %s %s %d vs %s %d %s", leagueName(record.sport),
                  record.game.awayAbbr, record.game.awayScore,
                  record.game.homeAbbr, record.game.homeScore,
                  strcmp(record.game.periodStr, "OT") == 0 ? "F-OT" : "F");
@@ -1439,135 +1027,37 @@ void drawSportsTicker() {
     dma_display->print(sportsTicker);
 }
 
-void drawUpperSportsScreen() {
-    if (upperGameCount <= 0) {
-        dma_display->fillScreen(0);
-        dma_display->setTextSize(1);
-        dma_display->setTextWrap(false);
-        dma_display->setTextColor(dma_display->color565(255, 180, 0));
-        dma_display->setCursor(1, 13);
-        dma_display->print("NO GAMES TODAY");
-        drawSportsTicker();
-        return;
-    }
-
-    const UpperGameItem& g = upperGames[upperGameIndex % upperGameCount];
-    dma_display->fillScreen(0);
-    dma_display->setTextSize(1);
-    dma_display->setTextWrap(false);
-    if (g.sport == SPORT_UPPER_NFL || g.sport == SPORT_UPPER_NHL ||
-        g.sport == SPORT_UPPER_NBA || g.sport == SPORT_UPPER_MLB) {
-        drawTeamGameScreen(g);
-        drawSportsTicker();
-        return;
-    }
-    if (g.sport == SPORT_UPPER_F1) {
-        dma_display->setTextColor(dma_display->color565(255, 60, 40));
-        dma_display->setCursor(0, 0);
-        dma_display->print("F1 RACE LEADERS");
-        dma_display->setTextColor(dma_display->color565(255, 255, 255));
-        for (int i = 0; i < f1RowCount && i < 2; i++) {
-            dma_display->setCursor(0, 8 + i * 8);
-            dma_display->print(f1Rows[i]);
-        }
-        drawSportsTicker();
-        return;
-    }
-    uint16_t scoreYellow = dma_display->color565(255, 215, 0);
-    uint16_t white = dma_display->color565(255, 255, 255);
-    uint16_t cyan = dma_display->color565(0, 210, 255);
-    uint16_t rowRule = dma_display->color565(35, 50, 65);
-    dma_display->drawFastHLine(0, 8, 64, rowRule);
-    dma_display->drawFastHLine(0, 16, 64, rowRule);
-    dma_display->drawFastHLine(0, 24, 64, rowRule);
-
-    // Away 8x8 crest + primary-colored abbreviation pill
-    drawGameTeamMark(0, 0, g, true);
-    drawTeamAbbrBadge(9, 0, g.sport, g.awayAbbr);
-
-    // Home 8x8 crest + primary-colored abbreviation pill
-    drawGameTeamMark(0, 8, g, false);
-    drawTeamAbbrBadge(9, 8, g.sport, g.homeAbbr);
-
-    if (g.isLive || g.isFinal) {
-        // Live scores + period/quarter + time remaining
-        char aBuf[6];
-        char hBuf[6];
-        snprintf(aBuf, sizeof(aBuf), "%d", g.awayScore);
-        snprintf(hBuf, sizeof(hBuf), "%d", g.homeScore);
-
-        dma_display->setTextColor(scoreYellow);
-        dma_display->setCursor(28, 1);
-        dma_display->print(aBuf);
-        dma_display->setCursor(28, 9);
-        dma_display->print(hBuf);
-
-        // NFL possession ball indicator
-        if (g.sport == SPORT_UPPER_NFL) {
-            if (g.awayPossession) {
-                drawFootballPossessionIcon(24, 1);
-            } else if (g.homePossession) {
-                drawFootballPossessionIcon(24, 9);
-            }
-        }
-
-        dma_display->setTextColor(cyan);
-        dma_display->setCursor(46, 1);
-        dma_display->print(g.isFinal ? "FIN" : g.periodStr);
-
-    } else {
-        // Not active / pregame: show matchup + game start time
-        dma_display->setTextColor(white);
-        dma_display->setCursor(28, 1);
-        dma_display->print("VS");
-
-        dma_display->setTextColor(cyan);
-        dma_display->setCursor(34, 9);
-        dma_display->print(g.clockOrStartStr);
-    }
-
-    const char* league = g.sport == SPORT_UPPER_NHL ? "NHL" :
-                         g.sport == SPORT_UPPER_NFL ? "NFL" :
-                         g.sport == SPORT_UPPER_NBA ? "NBA" :
-                         g.sport == SPORT_UPPER_MLB ? "MLB" : "F1";
-    const char* state = g.isFinal ? "FINAL" : g.isLive ? "LIVE" : "PRE";
-    char statusLine[16];
-    snprintf(statusLine, sizeof(statusLine), "%s %s", league, state);
-    dma_display->setTextColor(dma_display->color565(255, 100, 30));
-    dma_display->setCursor(1, 17);
-    dma_display->print(statusLine);
-
-    dma_display->setCursor(1, 25);
-    dma_display->setTextColor(cyan);
-    if (g.isLive && g.sport == SPORT_UPPER_NFL) {
-        char gameLine[20];
-        snprintf(gameLine, sizeof(gameLine), "%s %s", g.clockOrStartStr, g.detailStr);
-        dma_display->print(gameLine);
-    } else if (g.isLive && g.sport == SPORT_UPPER_NHL) {
-        dma_display->print(g.clockOrStartStr);
-        dma_display->print(" SOG");
-    } else if (g.isLive) {
-        dma_display->print(g.clockOrStartStr);
-    } else if (g.isFinal) {
-        dma_display->print("POST GAME");
-    } else {
-        dma_display->print(g.clockOrStartStr);
+static void drawF1Screen() {
+    dma_display->setTextColor(dma_display->color565(255, 60, 40));
+    dma_display->setCursor(0, 0);
+    dma_display->print("F1 RACE LEADERS");
+    dma_display->setTextColor(dma_display->color565(255, 255, 255));
+    for (int i = 0; i < f1RowCount && i < 2; i++) {
+        dma_display->setCursor(0, 8 + i * 8);
+        dma_display->print(f1Rows[i]);
     }
 }
 
+void drawUpperSportsScreen() {
+    dma_display->fillScreen(0);
+    dma_display->setTextSize(1);
+    dma_display->setTextWrap(false);
+    if (upperGameCount <= 0) {
+        dma_display->setTextColor(dma_display->color565(255, 180, 0));
+        dma_display->setCursor(1, 13);
+        dma_display->print("NO GAMES TODAY");
+    } else {
+        const UpperGameItem& g = upperGames[upperGameIndex % upperGameCount];
+        if (g.sport == SPORT_UPPER_F1) drawF1Screen();
+        else drawTeamGameScreen(g);
+    }
+    drawSportsTicker();
+}
+
 void fetchWeather() {
-    if (WiFi.status() != WL_CONNECTED) return;
-    WiFiClientSecure client;
-    client.setInsecure();
-    HTTPClient http;
-    const char* url = "https://api.open-meteo.com/v1/forecast?latitude=51.0447&longitude=-114.0719&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=4&timezone=America%2FEdmonton";
-    if (!http.begin(client, url)) return;
-    int code = http.GET();
-    if (code != HTTP_CODE_OK) { http.end(); return; }
     JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, http.getString(), DeserializationOption::NestingLimit(15));
-    http.end();
-    if (err) return;
+    if (!fetchJson("https://api.open-meteo.com/v1/forecast?latitude=51.0447&longitude=-114.0719&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=4&timezone=America%2FEdmonton",
+                   doc, nullptr, "Weather")) return;
     weatherAvailable = true;
     int wc = doc["current"]["weather_code"] | 0;
     currentWeatherCode = wc;
@@ -1595,117 +1085,6 @@ void fetchWeather() {
         if (i == 0) strlcpy(forecastDays[i], "TD", sizeof(forecastDays[i]));
         else strlcpy(forecastDays[i], dayNames[weekdayFromIso(date)], sizeof(forecastDays[i]));
     }
-}
-
-static String encodeUrlComponent(const char* input) {
-    static const char hex[] = "0123456789ABCDEF";
-    String encoded;
-    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(input); *p; ++p) {
-        unsigned char c = *p;
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
-            encoded += (char)c;
-        } else {
-            encoded += '%';
-            encoded += hex[c >> 4];
-            encoded += hex[c & 0x0F];
-        }
-    }
-    return encoded;
-}
-
-bool getHomeTeamTemperature(const char* city, int& temperatureC) {
-    if (!city || !city[0] || WiFi.status() != WL_CONNECTED) {
-        Serial.printf("Home WX unavailable: city='%s' wifi=%d\n", city ? city : "<null>", WiFi.status());
-        return false;
-    }
-    unsigned long now = millis();
-    HomeWeatherCacheEntry* entry = nullptr;
-    for (int i = 0; i < homeWeatherCacheCount; i++) {
-        if (strcmp(homeWeatherCache[i].city, city) == 0) { entry = &homeWeatherCache[i]; break; }
-    }
-    if (!entry) {
-        if (homeWeatherCacheCount < MAX_DAILY_EVENTS) entry = &homeWeatherCache[homeWeatherCacheCount++];
-        else entry = &homeWeatherCache[0];
-        memset(entry, 0, sizeof(*entry));
-        strlcpy(entry->city, city, sizeof(entry->city));
-    }
-    if (entry->weatherValid && now - entry->lastAttemptMs < 900000UL) {
-        temperatureC = entry->temperatureC;
-        Serial.printf("Home WX cache: %s %dC\n", city, temperatureC);
-        return true;
-    }
-    if (entry->lastAttemptMs && now - entry->lastAttemptMs < (entry->weatherValid ? 900000UL : 300000UL))
-        return false;
-    entry->lastAttemptMs = now;
-
-    WiFiClientSecure client;
-    client.setInsecure();
-    HTTPClient http;
-    http.setTimeout(4000);
-    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-
-    if (!entry->coordinatesValid) {
-        String geocodeUrl = "https://geocoding-api.open-meteo.com/v1/search?name=";
-        geocodeUrl += encodeUrlComponent(city);
-        geocodeUrl += "&count=1&language=en&format=json";
-        if (!http.begin(client, geocodeUrl)) return false;
-        http.addHeader("User-Agent", "ESP32S3");
-        int geoCode = http.GET();
-        if (geoCode != HTTP_CODE_OK) { Serial.printf("Home WX geocode HTTP %d for %s\n", geoCode, city); http.end(); return false; }
-        String geoPayload = http.getString();
-        http.end();
-        JsonDocument geoDoc;
-        DeserializationError geoErr = deserializeJson(geoDoc, geoPayload);
-        if (geoErr) { Serial.printf("Home WX geocode JSON error for %s: %s\n", city, geoErr.c_str()); return false; }
-        JsonArray results = geoDoc["results"].as<JsonArray>();
-        if (results.size() == 0) { Serial.printf("Home WX city not found: %s\n", city); return false; }
-        entry->latitude = results[0]["latitude"] | 0.0;
-        entry->longitude = results[0]["longitude"] | 0.0;
-        entry->coordinatesValid = true;
-        Serial.printf("Home WX geocoded %s: %.4f, %.4f\n", city, entry->latitude, entry->longitude);
-    }
-
-    char weatherUrl[220];
-    snprintf(weatherUrl, sizeof(weatherUrl),
-             "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=temperature_2m&timezone=auto",
-             entry->latitude, entry->longitude);
-    if (!http.begin(client, weatherUrl)) return false;
-    http.addHeader("User-Agent", "ESP32S3");
-    int weatherCode = http.GET();
-    if (weatherCode != HTTP_CODE_OK) { Serial.printf("Home WX forecast HTTP %d for %s\n", weatherCode, city); http.end(); return false; }
-    String weatherPayload = http.getString();
-    http.end();
-    JsonDocument weatherDoc;
-    DeserializationError weatherErr = deserializeJson(weatherDoc, weatherPayload);
-    if (weatherErr) { Serial.printf("Home WX forecast JSON error for %s: %s\n", city, weatherErr.c_str()); return false; }
-    JsonVariantConst temperature = weatherDoc["current"]["temperature_2m"];
-    if (temperature.isNull()) { Serial.printf("Home WX temp missing for %s\n", city); return false; }
-    entry->temperatureC = (int)round((float)(temperature | 0.0));
-    entry->weatherValid = true;
-    temperatureC = entry->temperatureC;
-    Serial.printf("Home WX result: %s %dC\n", city, temperatureC);
-    return true;
-}
-
-void drawCenteredText(const char* text, uint16_t color, int16_t y) {
-    int16_t width = (int16_t)strlen(text) * 6;
-    int16_t x = (PANEL_RES_X - width) / 2;
-    dma_display->setTextColor(color);
-    dma_display->setCursor(max<int16_t>(0, x), y);
-    dma_display->print(text);
-}
-
-const char* weatherLabel(int code) {
-    if (code == 0) return "CLEAR";
-    if (code <= 2) return "PART";
-    if (code == 3) return "CLOUD";
-    if (code <= 48) return "FOG";
-    if (code <= 67) return "RAIN";
-    if (code <= 77) return "SNOW";
-    if (code <= 82) return "SHOWR";
-    if (code <= 86) return "SNOW";
-    return "STORM";
 }
 
 void drawWeatherIcon(int cx, int cy, int code, int scale) {
@@ -1827,7 +1206,7 @@ void drawWeatherPage(bool forecast) {
     uint16_t gold = dma_display->color565(255, 210, 20);
     if (forecast) {
         if (forecastDayCount == 0) {
-            drawCenteredText("NO DATA", white, 12);
+            drawCenteredText("NO DATA", 12, white);
             return;
         }
         for (int x = 16; x < 64; x += 16) {
@@ -1849,13 +1228,13 @@ void drawWeatherPage(bool forecast) {
     }
 
     dma_display->fillRect(0, 0, 64, 7, dma_display->color565(10, 25, 40));
-    drawCenteredText("CALGARY", white, 0);
+    drawCenteredText("CALGARY", 0, white);
     char timeText[12] = "--:--";
     formatCalgaryCurrentTime(timeText, sizeof(timeText));
-    drawCenteredText(timeText, white, 8);
+    drawCenteredText(timeText, 8, white);
 
     if (!weatherAvailable) {
-        drawCenteredText("NO DATA", white, 19);
+        drawCenteredText("NO DATA", 19, white);
         return;
     }
 
@@ -1867,52 +1246,91 @@ void drawWeatherPage(bool forecast) {
     int infoWidth = (int)strlen(infoLine) * 4 - 1;
     drawTinyText(infoLine, max(0, (64 - infoWidth) / 2), 27, cyan);
 }
-void setup() {
-   Serial.begin(115200);
-   delay(4000);
- WiFi.mode(WIFI_STA);
-WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-Serial.print("Connecting to Wi-Fi");
-
-unsigned long wifiStart = millis();
-while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < 15000) {
-    delay(500);
-    Serial.print(".");
+static void refreshData(bool includeStocks) {
+    fetchWeather();
+    fetchSportsGames();
+    if (includeStocks) fetchStockQuotes();
+    updateFinalGameLifecycle();
+    buildSportsTicker();
 }
-Serial.println();
 
-if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("Wi-Fi connected! IP: ");
-    Serial.println(WiFi.localIP());
-   configTzTime("MST7MDT,M3.2.0,M11.1.0", "pool.ntp.org", "time.nist.gov");
-    struct tm timeinfo;
-    if (getLocalTime(&timeinfo, 10000)) {
-        Serial.print("NTP synced: ");
-        Serial.println(&timeinfo, "%Y-%m-%d %H:%M:%S");
+static void drawCurrentPage() {
+    if (displayPage == PAGE_CURRENT_WEATHER) drawWeatherPage(false);
+    else if (displayPage == PAGE_FORECAST) drawWeatherPage(true);
+    else drawUpperSportsScreen();
+}
+
+// Current weather -> forecast -> each sports screen -> back to current weather.
+static void advancePage() {
+    if (displayPage == PAGE_CURRENT_WEATHER) {
+        displayPage = PAGE_FORECAST;
+    } else if (displayPage == PAGE_FORECAST) {
+        displayPage = PAGE_SPORTS;
+    } else if (upperGameCount > 0 && upperGameIndex + 1 < upperGameCount) {
+        upperGameIndex++;
     } else {
-        Serial.println("NTP sync pending.");
-    } 
-} else {
-    Serial.println("Wi-Fi timed out; continuing display.");
-}  
-delay(300);
-Serial.println("Booting Waveshare ESP32-S3 sports and weather display...");
-Serial.flush();
+        upperGameIndex = 0;
+        displayPage = PAGE_CURRENT_WEATHER;
+    }
+    drawCurrentPage();
+}
 
-    HUB75_I2S_CFG::i2s_pins _pins = {
+static void advanceTicker(unsigned long nowMs) {
+    if (lastTickerMotionMs == 0) lastTickerMotionMs = nowMs;
+    unsigned long elapsedMs = nowMs - lastTickerMotionMs;
+    lastTickerMotionMs = nowMs;
+    tickerSubpixel += (elapsedMs * TICKER_SPEED_PIXELS_PER_SECOND) / 1000.0f;
+    int pixelsToMove = (int)tickerSubpixel;
+    if (pixelsToMove <= 0) return;
+    tickerSubpixel -= pixelsToMove;
+    sportsTickerX -= pixelsToMove;
+    if (sportsTickerX < -sportsTickerPixelWidth) {
+        int cycleWidth = PANEL_RES_X + sportsTickerPixelWidth;
+        int overshoot = -sportsTickerPixelWidth - sportsTickerX;
+        sportsTickerX += ((overshoot / cycleWidth) + 1) * cycleWidth;
+    }
+    drawSportsTicker();
+}
+
+void setup() {
+    Serial.begin(115200);
+    delay(4000);
+
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    Serial.print("Connecting to Wi-Fi");
+    unsigned long wifiStart = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < 15000) {
+        delay(500);
+        Serial.print(".");
+    }
+    Serial.println();
+
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.print("Wi-Fi connected! IP: ");
+        Serial.println(WiFi.localIP());
+        configTzTime("MST7MDT,M3.2.0,M11.1.0", "pool.ntp.org", "time.nist.gov");
+        struct tm timeinfo;
+        if (getLocalTime(&timeinfo, 10000)) {
+            Serial.print("NTP synced: ");
+            Serial.println(&timeinfo, "%Y-%m-%d %H:%M:%S");
+        } else {
+            Serial.println("NTP sync pending.");
+        }
+    } else {
+        Serial.println("Wi-Fi timed out; continuing display.");
+    }
+    delay(300);
+    Serial.println("Booting Waveshare ESP32-S3 sports and weather display...");
+    Serial.flush();
+
+    HUB75_I2S_CFG::i2s_pins pins = {
         R1_PIN, G1_PIN, B1_PIN,
         R2_PIN, G2_PIN, B2_PIN,
         A_PIN,  B_PIN,  C_PIN,  D_PIN, E_PIN,
         LAT_PIN, OE_PIN, CLK_PIN
     };
-
-    HUB75_I2S_CFG mxconfig(
-        PANEL_RES_X,
-        PANEL_RES_Y,
-        PANEL_CHAIN,
-        _pins
-    );
-
+    HUB75_I2S_CFG mxconfig(PANEL_RES_X, PANEL_RES_Y, PANEL_CHAIN, pins);
     mxconfig.clkphase = true;
     mxconfig.i2sspeed = HUB75_I2S_CFG::HZ_10M;
     mxconfig.double_buff = false;
@@ -1920,97 +1338,47 @@ Serial.flush();
     dma_display = new MatrixPanel_I2S_DMA(mxconfig);
     if (!dma_display->begin()) {
         Serial.println("ERROR: HUB75 DMA allocation failed!");
-        while (true) {
-            delay(1000);
-        }
+        while (true) delay(1000);
     }
 
     // Cap brightness at 50/255 during USB bench testing
     dma_display->setBrightness8(50);
     dma_display->clearScreen();
-fetchUpperNhlAndNflGames();
-fetchWeather();
-fetchAdditionalSports();
-fetchF1Leaderboard();
-fetchStockQuotes();
-updateFinalGameLifecycle();
-buildSportsTicker();
-lastStockFetchMs = millis();
-lastDataFetchMs = millis();
-lastPageChangeMs = millis();
 
-drawWeatherPage(false);
-
+    refreshData(true);
+    lastDataFetchMs = millis();
+    lastPageChangeMs = millis();
+    drawWeatherPage(false);
 }
 
 void loop() {
     unsigned long nowMs = millis();
 
-if (nowMs - lastDataFetchMs >= DATA_FETCH_INTERVAL_MS) {
-    UpperGameItem previousGame = {};
-    bool hadPreviousGame = upperGameCount > 0;
-    if (hadPreviousGame) previousGame = upperGames[upperGameIndex % upperGameCount];
-    lastDataFetchMs = nowMs;
-    fetchWeather();
-    fetchUpperNhlAndNflGames();
-    fetchAdditionalSports();
-    fetchF1Leaderboard();
-    if (nowMs - lastStockFetchMs >= STOCK_FETCH_INTERVAL_MS) fetchStockQuotes();
-    updateFinalGameLifecycle();
-    buildSportsTicker();
-    bool restoredGame = false;
-    if (hadPreviousGame) {
-        for (int i = 0; i < upperGameCount; i++) {
+    if (nowMs - lastDataFetchMs >= DATA_FETCH_INTERVAL_MS) {
+        lastDataFetchMs = nowMs;
+        UpperGameItem previousGame = {};
+        bool hadPreviousGame = upperGameCount > 0;
+        if (hadPreviousGame) previousGame = upperGames[upperGameIndex % upperGameCount];
+
+        refreshData(nowMs - lastStockFetchMs >= STOCK_FETCH_INTERVAL_MS);
+
+        // Stay on the same game after a refresh if it is still in the rotation.
+        for (int i = 0; hadPreviousGame && i < upperGameCount; i++) {
             if (upperGames[i].sport == previousGame.sport &&
                 strcmp(upperGames[i].awayAbbr, previousGame.awayAbbr) == 0 &&
                 strcmp(upperGames[i].homeAbbr, previousGame.homeAbbr) == 0) {
                 upperGameIndex = i;
-                restoredGame = true;
                 break;
             }
         }
+        drawCurrentPage();
     }
-    if (!restoredGame) upperGameIndex = upperGameCount > 0 ? upperGameIndex % upperGameCount : 0;
-    if (displayPage == PAGE_CURRENT_WEATHER) drawWeatherPage(false);
-    else if (displayPage == PAGE_FORECAST) drawWeatherPage(true);
-    else drawUpperSportsScreen();
-}
 
-if (nowMs - lastPageChangeMs >= SCREEN_ROTATE_INTERVAL_MS) {
-    lastPageChangeMs = nowMs;
-    if (displayPage == PAGE_CURRENT_WEATHER) {
-        displayPage = PAGE_FORECAST;
-        drawWeatherPage(true);
-    } else if (displayPage == PAGE_FORECAST) {
-        displayPage = PAGE_SPORTS;
-        drawUpperSportsScreen();
-    } else if (upperGameCount > 0 && upperGameIndex + 1 < upperGameCount) {
-        upperGameIndex++;
-        drawUpperSportsScreen();
-    } else {
-        upperGameIndex = 0;
-        displayPage = PAGE_CURRENT_WEATHER;
-        drawWeatherPage(false);
+    if (nowMs - lastPageChangeMs >= SCREEN_ROTATE_INTERVAL_MS) {
+        lastPageChangeMs = nowMs;
+        advancePage();
     }
-}
 
-if (displayPage == PAGE_SPORTS) {
-    if (lastTickerMotionMs == 0) lastTickerMotionMs = nowMs;
-    unsigned long elapsedMs = nowMs - lastTickerMotionMs;
-    lastTickerMotionMs = nowMs;
-    tickerSubpixel += (elapsedMs * TICKER_SPEED_PIXELS_PER_SECOND) / 1000.0f;
-    int pixelsToMove = (int)tickerSubpixel;
-    if (pixelsToMove > 0) {
-        tickerSubpixel -= pixelsToMove;
-        sportsTickerX -= pixelsToMove;
-        if (sportsTickerX < -sportsTickerPixelWidth) {
-            int cycleWidth = PANEL_RES_X + sportsTickerPixelWidth;
-            int overshoot = -sportsTickerPixelWidth - sportsTickerX;
-            sportsTickerX += ((overshoot / cycleWidth) + 1) * cycleWidth;
-        }
-        drawSportsTicker();
-    }
-} else {
-    lastTickerMotionMs = nowMs;
-}
+    if (displayPage == PAGE_SPORTS) advanceTicker(nowMs);
+    else lastTickerMotionMs = nowMs;
 }
