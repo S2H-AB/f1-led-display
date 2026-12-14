@@ -1274,6 +1274,15 @@ static void fetchTask(void*) {
     }
 }
 
+// Matches by the feed's game ID, so two games between the same teams (a doubleheader, or
+// yesterday's final next to today's game) are told apart. The F1 screen has no ID and
+// falls back to the sport and team fields.
+static bool isSameGame(const UpperGameItem& a, const UpperGameItem& b) {
+    if (a.sport != b.sport) return false;
+    if (a.gameId[0] || b.gameId[0]) return strcmp(a.gameId, b.gameId) == 0;
+    return strcmp(a.awayAbbr, b.awayAbbr) == 0 && strcmp(a.homeAbbr, b.homeAbbr) == 0;
+}
+
 // Copies fetchedData into shownData. Only called while the fetch task is not writing to it.
 static void applyFetchedData() {
     UpperGameItem previousGame = {};
@@ -1286,10 +1295,7 @@ static void applyFetchedData() {
 
     // Stay on the same game after a refresh if it is still in the rotation.
     for (int i = 0; hadPreviousGame && i < shownData.upperGameCount; i++) {
-        const UpperGameItem& game = shownData.upperGames[i];
-        if (game.sport == previousGame.sport &&
-            strcmp(game.awayAbbr, previousGame.awayAbbr) == 0 &&
-            strcmp(game.homeAbbr, previousGame.homeAbbr) == 0) {
+        if (isSameGame(shownData.upperGames[i], previousGame)) {
             upperGameIndex = i;
             break;
         }
