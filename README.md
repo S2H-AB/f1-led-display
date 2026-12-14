@@ -24,8 +24,8 @@ Sports feeds refresh about once per minute. NFL, NHL, NBA, and MLB games use a c
 
 - Pregame screens show the scheduled local start time and `KICK OFF`, `PUCK DROP`, `TIP OFF`, or `1ST PITCH`.
 - Live screens show the score and game clock. NFL screens show a football icon beside the score for the team with possession. NFL/NBA halftime displays `HALF`; NHL intermissions display which break it is: `1ST INT`, `2ND INT`, `3RD INT`, or `OT INT`.
-- Final scores remain in the full-screen game rotation for 10 minutes after the firmware first sees a final status. They then leave the full-screen rotation and enter the ticker. Final scores leave the ticker at 9:00 AM local time the next morning (a game that ends after midnight clears at 9:00 AM that morning).
-- The 10-minute final timer is held in memory. If the board restarts while a game is final, its timer starts again the first time the firmware sees that final status.
+- Final scores remain in the full-screen game rotation for 5 minutes after the firmware first sees a final status. They then leave the full-screen rotation and enter the ticker. Final scores leave the ticker at 9:00 AM local time the next morning (a game that ends after midnight clears at 9:00 AM that morning).
+- The 5-minute final timer is held in memory. If the board restarts while a game is final, its timer starts again the first time the firmware sees that final status.
 - Times use Calgary local time. Alberta stopped changing its clocks in 2026 and stays on UTC-6 all year; the firmware's time zone is set by `CALGARY_TZ` in `src/main.cpp`.
 
 ## Ticker
@@ -34,7 +34,7 @@ The yellow ticker scrolls along the bottom of the sports screens at approximatel
 
 - Suncor (`SU`) and MTY stock prices in CAD
 - Current conditions, e.g. `CALGARY -4C PARTLY CLOUDY`
-- Final scores (after their 10 minutes on a full screen), until 9:00 AM the next morning
+- Final scores (after their 5 minutes on a full screen), until 9:00 AM the next morning
 - Five news headlines from Google News top stories for Canada
 
 Pregame and live game updates are not included. Stock quotes and headlines refresh every 15 minutes, station readings every 2 minutes, and sports about every minute. Accented letters and curly quotes in headlines are shown as plain letters and straight quotes, because the panel's font is ASCII only.

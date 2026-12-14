@@ -152,7 +152,7 @@ static bool suncorPriceValid = false;
 static bool mtyPriceValid = false;
 static unsigned long lastStockFetchMs = 0;
 static const unsigned long STOCK_FETCH_INTERVAL_MS = 900000UL;
-static const time_t FINAL_SCREEN_DURATION_SECONDS = 600;
+static const time_t FINAL_SCREEN_DURATION_SECONDS = 300;  // 5 minutes on a full screen, then the ticker
 // Final scores leave the ticker at the next 9:00 AM local time after the game ends:
 // an evening game clears the next morning, a game ending after midnight clears that morning.
 static const int FINAL_TICKER_CLEAR_HOUR = 9;
