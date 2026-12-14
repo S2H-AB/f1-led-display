@@ -79,6 +79,7 @@ struct FinalGameRecord {
     UpperSportType sport;
     char gameId[24];
     time_t firstFinalSeenAt;
+    time_t removeFromTickerAt;  // next 9:00 AM local after the game went final
     UpperGameItem game;
 };
 
@@ -152,7 +153,23 @@ static bool mtyPriceValid = false;
 static unsigned long lastStockFetchMs = 0;
 static const unsigned long STOCK_FETCH_INTERVAL_MS = 900000UL;
 static const time_t FINAL_SCREEN_DURATION_SECONDS = 600;
-static const time_t FINAL_TICKER_RETENTION_SECONDS = 86400;
+// Final scores leave the ticker at the next 9:00 AM local time after the game ends:
+// an evening game clears the next morning, a game ending after midnight clears that morning.
+static const int FINAL_TICKER_CLEAR_HOUR = 9;
+
+static time_t nextTickerClearTime(time_t finalSeenAt) {
+    struct tm localTm;
+    localtime_r(&finalSeenAt, &localTm);
+    localTm.tm_hour = FINAL_TICKER_CLEAR_HOUR;
+    localTm.tm_min = 0;
+    localTm.tm_sec = 0;
+    time_t clearAt = mktime(&localTm);
+    if (clearAt <= finalSeenAt) {
+        localTm.tm_mday += 1;  // mktime normalizes month and year rollover
+        clearAt = mktime(&localTm);
+    }
+    return clearAt;
+}
 
 // Alberta stopped changing clocks in 2026 and stays on UTC-6 all year.
 // POSIX TZ strings use the opposite sign, so UTC-6 is written as 6.
@@ -1088,6 +1105,7 @@ void updateFinalGameLifecycle() {
                 record->sport = game.sport;
                 makeFinalGameKey(game, record->gameId, sizeof(record->gameId));
                 record->firstFinalSeenAt = now;
+                record->removeFromTickerAt = nextTickerClearTime(now);
             }
             if (record) {
                 record->game = game;
@@ -1101,7 +1119,7 @@ void updateFinalGameLifecycle() {
     fetchedData.upperGameCount = writeIndex;
 
     for (int i = 0; i < finalGameRecordCount;) {
-        if (now - finalGameRecords[i].firstFinalSeenAt >= FINAL_TICKER_RETENTION_SECONDS) {
+        if (now >= finalGameRecords[i].removeFromTickerAt) {
             for (int j = i + 1; j < finalGameRecordCount; ++j) finalGameRecords[j - 1] = finalGameRecords[j];
             --finalGameRecordCount;
         } else {
