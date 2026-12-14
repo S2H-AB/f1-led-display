@@ -1,38 +1,70 @@
-# Waveshare ESP32-S3 64×32 Multi-League Sports Scoreboard & Ticker
+# Waveshare ESP32-S3 Sports and Weather Display
 
-Live sports scoreboard and horizontal multi-league ticker running on a **Waveshare ESP32-S3-RGB-Matrix (`SKU: 34422`)** driving a single **64×32 HUB75 RGB LED matrix panel**.
+Firmware for a Waveshare ESP32-S3 driving one 64x32 HUB75 RGB LED matrix. It rotates through Calgary weather, a four-day forecast, and sports screens with a yellow scrolling ticker.
 
-## Hardware & HUB75 Configuration
-- **Board:** Waveshare ESP32-S3-RGB-Matrix (`esp32-s3-devkitc-1`, 8 MB Flash)
-- **Display:** Single `64×32` HUB75 RGB LED Matrix (`PANEL_RES_X = 64`, `PANEL_RES_Y = 32`, `PANEL_CHAIN = 1`)
-- **Pinout:** `R1=4, G1=5, B1=6, R2=7, G2=15, B2=16, A=18, B=8, C=3, D=42, E=9, LAT=40, OE=2, CLK=41`
-- **Signal Timing & Brightness:**
-  - `mxconfig.clkphase = true`
-  - `mxconfig.i2sspeed = HUB75_I2S_CFG::HZ_10M` (eliminates vertical scanline ghosting)
-  - `mxconfig.double_buff = false`
-  - Bench brightness capped at `50 / 255` (`dma_display->setBrightness8(50)`)
-- **Serial Monitor:** `COM3` at `115200` baud (`--raw`)
+## Hardware
 
-## Display Layout & Features (MVP v1)
-- **Upper Scoreboard (`y = 0..23`):**
-  - Rotates active and pregame **NHL** and **NFL** matchups every **15 seconds** (`UPPER_ROTATE_INTERVAL_MS = 15000`), refreshing live data every **30 seconds**.
-  - Renders `8×8` two-color rounded team crests (`drawTeamCrest8x8`) with crisp `5×7` team initials alongside matching primary-colored 3-letter team abbreviations (`drawTeamAbbrBadge`, transparent background).
-  - Full 32-team NHL and 32-team NFL color lookup tables tuned for LED contrast (including custom high-contrast tuning for `OTT`, `CHI`, and `ANA`).
-  - Displays live scores, period/quarter, game clock or intermission status (`INT`), shots on goal (`SOG`), NFL possession football indicator, and NFL down-and-distance.
-  - Converts UTC game start times to local **Calgary Mountain Time** (`MST`/`MDT` with automatic Alberta DST rules and `+1` hour clock alignment).
-- **Bottom Multi-League Ticker (`y = 24..31`):**
-  - Smooth horizontal scroll (`40 ms` per pixel step) across **NHL, AJHL, NBA, NFL, and NCAAF** (`MAX_TICKER_GAMES = 80`, `3072`-byte static buffer), refreshing every **40 seconds**.
-  - Uses static ticker entry allocation, ArduinoJson `NestingLimit(25)` filters, and empty `competitions` array guards for heap/stack stability.
+- Board: Waveshare ESP32-S3-RGB-Matrix (`esp32-s3-devkitc-1`, 8 MB flash)
+- Display: one 64x32 HUB75 panel
+- HUB75 pin map and display timing are configured in `src/main.cpp`.
+- Bench brightness is set to 50/255.
+- Serial monitor: 115200 baud.
 
-## Data Feeds (No API Keys Required for Core Leagues)
-- **NHL:** `https://api-web.nhle.com/v1/score/now`
-- **AJHL:** `https://lscluster.hockeytech.com/feed/index.php?feed=modulekit&view=scorebar&client_code=ajhl&fmt=json&lang=en` (optional `AJHL_HT_KEY` in `include/secrets.h`)
-- **NBA:** `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard`
-- **NFL:** `https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard`
-- **NCAAF:** `https://site.api.espn.com/apis/site/v2/sports/football/college-football/scoreboard?limit=50`
+## Screens and timing
 
-## Build, Upload & Monitor (PlatformIO)
-1. Configure Wi-Fi credentials in `include/secrets.h` (`WIFI_SSID`, `WIFI_PASSWORD`, `AJHL_HT_KEY`).
-2. Build and flash over USB:
+The display changes pages every 10 seconds:
+
+1. Calgary current conditions and local clock
+2. Calgary four-day forecast
+3. Sports screens
+
+Sports feeds refresh about once per minute. NFL, NHL, NBA, and MLB games use a compact screen with team abbreviations, start time or score, and game status. When an F1 event is on today's ESPN scoreboard, an F1 leaderboard screen shows the top two positions.
+
+- Pregame screens show the scheduled local start time and `KICK OFF`, `PUCK DROP`, `TIP OFF`, or `1ST PITCH`.
+- Live screens show the score and game clock. NFL screens show a football icon beside the score for the team with possession. NFL/NBA halftime displays `HALF`; NHL intermission displays `INT`.
+- Final scores remain in the full-screen game rotation for 10 minutes after the firmware first sees a final status. They then leave the full-screen rotation and enter the ticker. Final scores stay ticker-eligible for up to 24 hours.
+- The 10-minute final timer is held in memory. If the board restarts while a game is final, its timer starts again the first time the firmware sees that final status.
+- Scheduled sports times and the Calgary clock include a one-hour display adjustment for the observed offset.
+
+## Ticker
+
+The yellow ticker scrolls at approximately 28 pixels per second. Its default segment contains:
+
+- Suncor (`SU`) and MTY stock prices in CAD
+- Calgary's four-day forecast highs and lows
+
+Eligible final scores are appended after the default segment, so they repeat between default ticker cycles. Pregame and live game updates are not included. Stock quotes refresh every 15 minutes; sports and weather data refresh about every minute.
+
+Stock prices are requested from Yahoo Finance's chart endpoint without an API key. This endpoint is unofficial and may be unavailable; a missing quote is shown as `--` until a later refresh succeeds.
+
+## Data sources
+
+- NHL scores: `https://api-web.nhle.com/v1/score/now`
+- NFL scoreboard: `https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard`
+- NBA scoreboard: `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard`
+- MLB scoreboard: `https://site.api.espn.com/apis/site/v2/sports/baseball/mlb/scoreboard`
+- F1 leaderboard: `https://site.api.espn.com/apis/site/v2/sports/racing/f1/scoreboard`
+- Calgary weather and forecast: Open-Meteo
+
+## Configure, build, upload, and monitor
+
+1. Set `WIFI_SSID` and `WIFI_PASSWORD` in `include/secrets.h`. That file is ignored by Git and should not be committed.
+2. Build with PlatformIO:
+
    ```powershell
-   pio run -t upload
+   pio run
+   ```
+
+3. Upload over USB (replace `COM3` if the board uses another port):
+
+   ```powershell
+   pio run --target upload --upload-port COM3
+   ```
+
+4. Open the serial monitor:
+
+   ```powershell
+   pio device monitor --port COM3 --baud 115200
+   ```
+
+PlatformIO configuration and library dependencies are in `platformio.ini`.
