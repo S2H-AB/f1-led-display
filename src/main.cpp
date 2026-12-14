@@ -601,8 +601,20 @@ static void fetchNhlGames() {
     filter["games"][0]["homeTeam"]["score"] = true;
     filter["games"][0]["homeTeam"]["sog"] = true;
 
+    // Ask for Calgary's date explicitly: score/now rolls to the next day on the NHL's
+    // schedule, not at local midnight.
+    String url = "https://api-web.nhle.com/v1/score/now";
+    struct tm localNow;
+    if (getLocalTime(&localNow, 10)) {
+        char dated[48];
+        strftime(dated, sizeof(dated), "https://api-web.nhle.com/v1/score/%Y-%m-%d", &localNow);
+        url = dated;
+    } else {
+        Serial.println("NHL date unavailable; using score/now");
+    }
+
     JsonDocument doc;
-    if (!fetchJson("https://api-web.nhle.com/v1/score/now", doc, &filter, "NHL")) return;
+    if (!fetchJson(url, doc, &filter, "NHL")) return;
 
     int countBefore = fetchedData.upperGameCount;
     for (JsonObject g : doc["games"].as<JsonArray>()) {
