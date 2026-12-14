@@ -775,9 +775,22 @@ static void fetchNhlGames() {
             else if (period == 4) strlcpy(item.periodStr, "OT", sizeof(item.periodStr));
             else snprintf(item.periodStr, sizeof(item.periodStr), "P%d", period);
 
-            if (g["clock"]["inIntermission"] | false)
-                strlcpy(item.clockOrStartStr, "INT", sizeof(item.clockOrStartStr));
-            else
+            if (g["clock"]["inIntermission"] | false) {
+                // During a break the feed's period is the one that just ended:
+                // period 1 -> "1ST INT", 2 -> "2ND INT", 3 -> "3RD INT", 4 -> "OT INT",
+                // 5+ (playoff overtimes) -> "2OT INT", "3OT INT", ...
+                if (period <= 3) {
+                    static const char* ordinals[] = {"1ST", "2ND", "3RD"};
+                    snprintf(item.clockOrStartStr, sizeof(item.clockOrStartStr), "%s INT",
+                             ordinals[max(period, 1) - 1]);
+                } else if (period == 4) {
+                    strlcpy(item.clockOrStartStr, "OT INT", sizeof(item.clockOrStartStr));
+                } else {
+                    snprintf(item.clockOrStartStr, sizeof(item.clockOrStartStr), "%dOT INT", period - 3);
+                }
+                Serial.printf("NHL %s@%s intermission: period=%d -> %s\n", item.awayAbbr, item.homeAbbr,
+                              period, item.clockOrStartStr);
+            } else
                 strlcpy(item.clockOrStartStr, g["clock"]["timeRemaining"] | "00:00", sizeof(item.clockOrStartStr));
             snprintf(item.detailStr, sizeof(item.detailStr), "SOG %d-%d",
                      (int)(g["awayTeam"]["sog"] | 0), (int)(g["homeTeam"]["sog"] | 0));
@@ -1029,7 +1042,7 @@ void drawTeamGameScreen(const UpperGameItem& g) {
                      g.periodStr[1] ? g.periodStr + 1 : "1");
             drawCenteredText(inningLine, 16, gold);
         } else {
-            if (strcmp(g.clockOrStartStr, "HALF") == 0 || strcmp(g.clockOrStartStr, "INT") == 0) {
+            if (strcmp(g.clockOrStartStr, "HALF") == 0 || strstr(g.clockOrStartStr, "INT")) {
                 drawCenteredText(g.clockOrStartStr, 16, gold);
             } else {
                 char timerLine[20];

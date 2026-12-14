@@ -23,7 +23,7 @@ Weather icons show a crescent moon instead of the sun at night (with two stars w
 Sports feeds refresh about once per minute. NFL, NHL, NBA, and MLB games use a compact screen with team abbreviations, start time or score, and game status. When an F1 event is on today's ESPN scoreboard, an F1 leaderboard screen shows the top two positions.
 
 - Pregame screens show the scheduled local start time and `KICK OFF`, `PUCK DROP`, `TIP OFF`, or `1ST PITCH`.
-- Live screens show the score and game clock. NFL screens show a football icon beside the score for the team with possession. NFL/NBA halftime displays `HALF`; NHL intermission displays `INT`.
+- Live screens show the score and game clock. NFL screens show a football icon beside the score for the team with possession. NFL/NBA halftime displays `HALF`; NHL intermissions display which break it is: `1ST INT`, `2ND INT`, `3RD INT`, or `OT INT`.
 - Final scores remain in the full-screen game rotation for 10 minutes after the firmware first sees a final status. They then leave the full-screen rotation and enter the ticker. Final scores stay ticker-eligible for up to 24 hours.
 - The 10-minute final timer is held in memory. If the board restarts while a game is final, its timer starts again the first time the firmware sees that final status.
 - Times use Calgary local time. Alberta stopped changing its clocks in 2026 and stays on UTC-6 all year; the firmware's time zone is set by `CALGARY_TZ` in `src/main.cpp`.
