@@ -8,6 +8,7 @@
 #include <time.h>
 #include <math.h>
 #include <ctype.h>
+#include <atomic>
 #include "secrets.h"
 
 // Panel dimensions (64x32 single module)
@@ -81,8 +82,31 @@ struct FinalGameRecord {
     UpperGameItem game;
 };
 
-UpperGameItem upperGames[MAX_UPPER_GAMES];
-int upperGameCount = 0;
+// Everything the screens draw from. The fetch task (core 0) fills fetchedData in the
+// background; loop() (core 1) copies it into shownData between frames and only draws
+// from shownData, so the display never waits on the network.
+struct ScreenData {
+    UpperGameItem upperGames[MAX_UPPER_GAMES];
+    int upperGameCount = 0;
+    bool weatherAvailable = false;
+    int currentTempC = 0;
+    int currentWeatherCode = 0;
+    int currentHumidity = 0;
+    int currentWind = 0;
+    int forecastCodes[4] = {};
+    int forecastHighs[4] = {};
+    int forecastLows[4] = {};
+    char forecastDays[4][4] = {"TOD", "MON", "TUE", "WED"};
+    int forecastDayCount = 0;
+    char f1Rows[3][24] = {"F1 DATA UNAVAILABLE", "", ""};
+    int f1RowCount = 0;
+    char sportsTicker[1400] = "NO SPORTS SCORES   ";
+};
+static ScreenData fetchedData;  // written only by the fetch task
+static ScreenData shownData;    // read only by loop()
+// Set by the fetch task when fetchedData is complete; cleared by loop() after copying it.
+// The fetch task does not touch fetchedData again until it is cleared.
+static std::atomic<bool> fetchedDataReady(false);
 int upperGameIndex = 0;
 
 // Team logo support: downloads ESPN/NHL PNG logos, scales them to 20x16 and caches the
@@ -107,21 +131,7 @@ const unsigned long SCREEN_ROTATE_INTERVAL_MS = 10000;
 
 enum DisplayPage { PAGE_CURRENT_WEATHER, PAGE_FORECAST, PAGE_SPORTS };
 DisplayPage displayPage = PAGE_CURRENT_WEATHER;
-unsigned long lastDataFetchMs = 0;
 unsigned long lastPageChangeMs = 0;
-int currentTempC = 0;
-int currentWeatherCode = 0;
-bool weatherAvailable = false;
-int currentHumidity = 0;
-int currentWind = 0;
-int forecastCodes[4] = {};
-int forecastHighs[4] = {};
-int forecastLows[4] = {};
-char forecastDays[4][4] = {"TOD", "MON", "TUE", "WED"};
-int forecastDayCount = 0;
-char f1Rows[3][24] = {"F1 DATA UNAVAILABLE", "", ""};
-int f1RowCount = 0;
-char sportsTicker[1400] = "NO SPORTS SCORES   ";
 char defaultTicker[700] = "SU -- CAD | MTY -- CAD | CALGARY FORECAST   ";
 int sportsTickerPixelWidth = 0;
 int sportsTickerX = PANEL_RES_X;
@@ -561,9 +571,9 @@ static void fetchNhlGames() {
     JsonDocument doc;
     if (!fetchJson("https://api-web.nhle.com/v1/score/now", doc, &filter, "NHL")) return;
 
-    int countBefore = upperGameCount;
+    int countBefore = fetchedData.upperGameCount;
     for (JsonObject g : doc["games"].as<JsonArray>()) {
-        if (upperGameCount >= MAX_UPPER_GAMES) break;
+        if (fetchedData.upperGameCount >= MAX_UPPER_GAMES) break;
         const char* st = g["gameState"] | "";
         bool live = strcmp(st, "LIVE") == 0 || strcmp(st, "CRIT") == 0;
         bool pre = strcmp(st, "FUT") == 0 || strcmp(st, "PRE") == 0;
@@ -605,14 +615,14 @@ static void fetchNhlGames() {
             formatLocalStartFromIsoUtc(g["startTimeUTC"] | "", item.clockOrStartStr, sizeof(item.clockOrStartStr));
             strlcpy(item.detailStr, "NHL PREGAME", sizeof(item.detailStr));
         }
-        upperGames[upperGameCount++] = item;
+        fetchedData.upperGames[fetchedData.upperGameCount++] = item;
     }
-    Serial.printf("NHL games added: %d\n", upperGameCount - countBefore);
+    Serial.printf("NHL games added: %d\n", fetchedData.upperGameCount - countBefore);
 }
 
-// Parses one ESPN scoreboard (NFL, NBA or MLB) for today's local date into upperGames.
+// Parses one ESPN scoreboard (NFL, NBA or MLB) for today's local date into fetchedData.upperGames.
 static void fetchEspnLeague(UpperSportType sport, const char* sportPath) {
-    if (upperGameCount >= MAX_UPPER_GAMES) return;
+    if (fetchedData.upperGameCount >= MAX_UPPER_GAMES) return;
     const char* league = leagueName(sport);
     String url = String("https://site.api.espn.com/apis/site/v2/sports/") + sportPath + "/scoreboard";
     if (!appendTodayDateParam(url))
@@ -644,9 +654,9 @@ static void fetchEspnLeague(UpperSportType sport, const char* sportPath) {
     JsonDocument doc;
     if (!fetchJson(url, doc, &filter, league)) return;
 
-    int countBefore = upperGameCount;
+    int countBefore = fetchedData.upperGameCount;
     for (JsonObject ev : doc["events"].as<JsonArray>()) {
-        if (upperGameCount >= MAX_UPPER_GAMES) break;
+        if (fetchedData.upperGameCount >= MAX_UPPER_GAMES) break;
         const char* st = ev["status"]["type"]["state"] | "";
         bool live = strcmp(st, "in") == 0;
         bool pre = strcmp(st, "pre") == 0;
@@ -737,9 +747,9 @@ static void fetchEspnLeague(UpperSportType sport, const char* sportPath) {
             formatLocalDayFromIsoUtc(startIso, item.startDayStr, sizeof(item.startDayStr));
             snprintf(item.detailStr, sizeof(item.detailStr), "%s PREGAME", league);
         }
-        upperGames[upperGameCount++] = item;
+        fetchedData.upperGames[fetchedData.upperGameCount++] = item;
     }
-    Serial.printf("%s games added: %d\n", league, upperGameCount - countBefore);
+    Serial.printf("%s games added: %d\n", league, fetchedData.upperGameCount - countBefore);
 }
 
 static void fetchF1Leaderboard() {
@@ -758,7 +768,7 @@ static void fetchF1Leaderboard() {
     if (!fetchJson(url, doc, &filter, "F1")) return;
 
     JsonArray events = doc["events"].as<JsonArray>();
-    f1RowCount = 0;
+    fetchedData.f1RowCount = 0;
     if (events.size() == 0) return;
     JsonObject selectedEvent = events[0];
     for (JsonObject event : events) {
@@ -766,20 +776,20 @@ static void fetchF1Leaderboard() {
     }
     JsonArray competitors = selectedEvent["competitions"][0]["competitors"];
     for (JsonObject c : competitors) {
-        if (f1RowCount >= 3) break;
+        if (fetchedData.f1RowCount >= 3) break;
         const char* name = c["athlete"]["displayName"] | "";
         if (!name[0]) name = c["team"]["displayName"] | "DRIVER";
         const char* score = c["score"] | "-";
         const char* position = c["status"]["position"]["displayName"] | "";
-        snprintf(f1Rows[f1RowCount], sizeof(f1Rows[f1RowCount]), "%s %.10s %s", position, name, score);
-        f1RowCount++;
+        snprintf(fetchedData.f1Rows[fetchedData.f1RowCount], sizeof(fetchedData.f1Rows[fetchedData.f1RowCount]), "%s %.10s %s", position, name, score);
+        fetchedData.f1RowCount++;
     }
-    if (f1RowCount > 0 && upperGameCount < MAX_UPPER_GAMES) {
+    if (fetchedData.f1RowCount > 0 && fetchedData.upperGameCount < MAX_UPPER_GAMES) {
         UpperGameItem item = {};
         item.sport = SPORT_UPPER_F1;
         strlcpy(item.awayAbbr, "F1", sizeof(item.awayAbbr));
         strlcpy(item.homeAbbr, "RACE", sizeof(item.homeAbbr));
-        upperGames[upperGameCount++] = item;
+        fetchedData.upperGames[fetchedData.upperGameCount++] = item;
     }
 }
 
@@ -790,14 +800,13 @@ void fetchSportsGames() {
         Serial.println("Sports fetch skipped: WiFi not connected");
         return;
     }
-    upperGameCount = 0;
+    fetchedData.upperGameCount = 0;
     fetchNhlGames();
     fetchEspnLeague(SPORT_UPPER_NFL, "football/nfl");
     fetchEspnLeague(SPORT_UPPER_NBA, "basketball/nba");
     fetchEspnLeague(SPORT_UPPER_MLB, "baseball/mlb");
     fetchF1Leaderboard();
-    upperGameIndex = upperGameCount > 0 ? upperGameIndex % upperGameCount : 0;
-    Serial.printf("Today's sports screens -> %d events\n", upperGameCount);
+    Serial.printf("Today's sports screens -> %d events\n", fetchedData.upperGameCount);
 }
 
 void drawCenteredText(const char* text, int y, uint16_t color) {
@@ -885,8 +894,8 @@ void updateFinalGameLifecycle() {
     if (now < 1700000000) return;
 
     int writeIndex = 0;
-    for (int i = 0; i < upperGameCount; ++i) {
-        UpperGameItem game = upperGames[i];
+    for (int i = 0; i < fetchedData.upperGameCount; ++i) {
+        UpperGameItem game = fetchedData.upperGames[i];
         if (game.isFinal && hasSportsTicker(game.sport)) {
             FinalGameRecord* record = findFinalGameRecord(game);
             if (!record && finalGameRecordCount < MAX_UPPER_GAMES) {
@@ -899,15 +908,13 @@ void updateFinalGameLifecycle() {
             if (record) {
                 record->game = game;
                 if (now - record->firstFinalSeenAt < FINAL_SCREEN_DURATION_SECONDS)
-                    upperGames[writeIndex++] = game;
+                    fetchedData.upperGames[writeIndex++] = game;
             }
         } else {
-            upperGames[writeIndex++] = game;
+            fetchedData.upperGames[writeIndex++] = game;
         }
     }
-    upperGameCount = writeIndex;
-    if (upperGameCount > 0) upperGameIndex %= upperGameCount;
-    else upperGameIndex = 0;
+    fetchedData.upperGameCount = writeIndex;
 
     for (int i = 0; i < finalGameRecordCount;) {
         if (now - finalGameRecords[i].firstFinalSeenAt >= FINAL_TICKER_RETENTION_SECONDS) {
@@ -949,15 +956,15 @@ void buildSportsTicker() {
         used += snprintf(defaultTicker + used, sizeof(defaultTicker) - used, " | MTY -- CAD");
     if (used < sizeof(defaultTicker))
         used += snprintf(defaultTicker + used, sizeof(defaultTicker) - used, " | CALGARY");
-    for (int i = 0; i < forecastDayCount && used < sizeof(defaultTicker); ++i) {
+    for (int i = 0; i < fetchedData.forecastDayCount && used < sizeof(defaultTicker); ++i) {
         used += snprintf(defaultTicker + used, sizeof(defaultTicker) - used, " %s %d/%d",
-                         forecastDays[i], forecastHighs[i], forecastLows[i]);
+                         fetchedData.forecastDays[i], fetchedData.forecastHighs[i], fetchedData.forecastLows[i]);
     }
 
-    strlcpy(sportsTicker, defaultTicker, sizeof(sportsTicker));
-    used = strlen(sportsTicker);
+    strlcpy(fetchedData.sportsTicker, defaultTicker, sizeof(fetchedData.sportsTicker));
+    used = strlen(fetchedData.sportsTicker);
     const time_t now = time(nullptr);
-    for (int i = 0; i < finalGameRecordCount && used < sizeof(sportsTicker); ++i) {
+    for (int i = 0; i < finalGameRecordCount && used < sizeof(fetchedData.sportsTicker); ++i) {
         const FinalGameRecord& record = finalGameRecords[i];
         if (now < record.firstFinalSeenAt || now - record.firstFinalSeenAt < FINAL_SCREEN_DURATION_SECONDS ||
             !hasSportsTicker(record.sport)) continue;
@@ -967,12 +974,11 @@ void buildSportsTicker() {
                  record.game.homeAbbr, record.game.homeScore,
                  strcmp(record.game.periodStr, "OT") == 0 ? "F-OT" : "F");
         size_t eventLen = strlen(event);
-        if (used + eventLen >= sizeof(sportsTicker) - 1) break;
-        memcpy(sportsTicker + used, event, eventLen);
+        if (used + eventLen >= sizeof(fetchedData.sportsTicker) - 1) break;
+        memcpy(fetchedData.sportsTicker + used, event, eventLen);
         used += eventLen;
-        sportsTicker[used] = '\0';
+        fetchedData.sportsTicker[used] = '\0';
     }
-    sportsTickerPixelWidth = (int)strlen(sportsTicker) * 6;
 }
 
 void drawSportsTicker() {
@@ -981,7 +987,7 @@ void drawSportsTicker() {
     dma_display->setTextWrap(false);
     dma_display->setTextColor(dma_display->color565(255, 210, 20));
     dma_display->setCursor(sportsTickerX, 24);
-    dma_display->print(sportsTicker);
+    dma_display->print(shownData.sportsTicker);
 }
 
 static void drawF1Screen() {
@@ -989,9 +995,9 @@ static void drawF1Screen() {
     dma_display->setCursor(0, 0);
     dma_display->print("F1 RACE LEADERS");
     dma_display->setTextColor(dma_display->color565(255, 255, 255));
-    for (int i = 0; i < f1RowCount && i < 2; i++) {
+    for (int i = 0; i < shownData.f1RowCount && i < 2; i++) {
         dma_display->setCursor(0, 8 + i * 8);
-        dma_display->print(f1Rows[i]);
+        dma_display->print(shownData.f1Rows[i]);
     }
 }
 
@@ -999,12 +1005,12 @@ void drawUpperSportsScreen() {
     dma_display->fillScreen(0);
     dma_display->setTextSize(1);
     dma_display->setTextWrap(false);
-    if (upperGameCount <= 0) {
+    if (shownData.upperGameCount <= 0) {
         dma_display->setTextColor(dma_display->color565(255, 180, 0));
         dma_display->setCursor(1, 13);
         dma_display->print("NO GAMES TODAY");
     } else {
-        const UpperGameItem& g = upperGames[upperGameIndex % upperGameCount];
+        const UpperGameItem& g = shownData.upperGames[upperGameIndex % shownData.upperGameCount];
         if (g.sport == SPORT_UPPER_F1) drawF1Screen();
         else drawTeamGameScreen(g);
     }
@@ -1015,12 +1021,12 @@ void fetchWeather() {
     JsonDocument doc;
     if (!fetchJson("https://api.open-meteo.com/v1/forecast?latitude=51.0447&longitude=-114.0719&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=4&timezone=America%2FEdmonton",
                    doc, nullptr, "Weather")) return;
-    weatherAvailable = true;
+    fetchedData.weatherAvailable = true;
     int wc = doc["current"]["weather_code"] | 0;
-    currentWeatherCode = wc;
-    currentTempC = (int)round((float)(doc["current"]["temperature_2m"] | 0.0));
-    currentHumidity = doc["current"]["relative_humidity_2m"] | 0;
-    currentWind = (int)round((float)(doc["current"]["wind_speed_10m"] | 0.0));
+    fetchedData.currentWeatherCode = wc;
+    fetchedData.currentTempC = (int)round((float)(doc["current"]["temperature_2m"] | 0.0));
+    fetchedData.currentHumidity = doc["current"]["relative_humidity_2m"] | 0;
+    fetchedData.currentWind = (int)round((float)(doc["current"]["wind_speed_10m"] | 0.0));
     const char* dayNames[] = {"SU", "MO", "TU", "WE", "TH", "FR", "SA"};
     auto weekdayFromIso = [](const char* isoDate) -> int {
         if (!isoDate || strlen(isoDate) < 10) return 0;
@@ -1033,14 +1039,14 @@ void fetchWeather() {
     JsonArray highs = doc["daily"]["temperature_2m_max"].as<JsonArray>();
     JsonArray lows = doc["daily"]["temperature_2m_min"].as<JsonArray>();
     JsonArray dates = doc["daily"]["time"].as<JsonArray>();
-    forecastDayCount = min(4, (int)codes.size());
-    for (int i = 0; i < forecastDayCount; i++) {
-        forecastCodes[i] = codes[i] | 0;
-        forecastHighs[i] = (int)round((float)(highs[i] | 0.0));
-        forecastLows[i] = (int)round((float)(lows[i] | 0.0));
+    fetchedData.forecastDayCount = min(4, (int)codes.size());
+    for (int i = 0; i < fetchedData.forecastDayCount; i++) {
+        fetchedData.forecastCodes[i] = codes[i] | 0;
+        fetchedData.forecastHighs[i] = (int)round((float)(highs[i] | 0.0));
+        fetchedData.forecastLows[i] = (int)round((float)(lows[i] | 0.0));
         const char* date = dates[i] | "";
-        if (i == 0) strlcpy(forecastDays[i], "TD", sizeof(forecastDays[i]));
-        else strlcpy(forecastDays[i], dayNames[weekdayFromIso(date)], sizeof(forecastDays[i]));
+        if (i == 0) strlcpy(fetchedData.forecastDays[i], "TD", sizeof(fetchedData.forecastDays[i]));
+        else strlcpy(fetchedData.forecastDays[i], dayNames[weekdayFromIso(date)], sizeof(fetchedData.forecastDays[i]));
     }
 }
 
@@ -1162,22 +1168,22 @@ void drawWeatherPage(bool forecast) {
     uint16_t cyan = dma_display->color565(30, 205, 255);
     uint16_t gold = dma_display->color565(255, 210, 20);
     if (forecast) {
-        if (forecastDayCount == 0) {
+        if (shownData.forecastDayCount == 0) {
             drawCenteredText("NO DATA", 12, white);
             return;
         }
         for (int x = 16; x < 64; x += 16) {
             dma_display->drawFastVLine(x, 0, 32, dma_display->color565(30, 45, 60));
         }
-        for (int i = 0; i < forecastDayCount; i++) {
+        for (int i = 0; i < shownData.forecastDayCount; i++) {
             int cx = 8 + i * 16;
             dma_display->setTextColor(white);
             dma_display->setCursor(cx - 6, 0);
-            dma_display->print(forecastDays[i]);
-            drawWeatherIcon(cx, 13, forecastCodes[i], 1);
+            dma_display->print(shownData.forecastDays[i]);
+            drawWeatherIcon(cx, 13, shownData.forecastCodes[i], 1);
             char high[5], low[5];
-            snprintf(high, sizeof(high), "%d", forecastHighs[i]);
-            snprintf(low, sizeof(low), "%d", forecastLows[i]);
+            snprintf(high, sizeof(high), "%d", shownData.forecastHighs[i]);
+            snprintf(low, sizeof(low), "%d", shownData.forecastLows[i]);
             drawTinyText(high, cx - ((int)strlen(high) * 4 - 1) / 2, 20, gold);
             drawTinyText(low, cx - ((int)strlen(low) * 4 - 1) / 2, 26, cyan);
         }
@@ -1190,16 +1196,16 @@ void drawWeatherPage(bool forecast) {
     formatCalgaryCurrentTime(timeText, sizeof(timeText));
     drawCenteredText(timeText, 8, white);
 
-    if (!weatherAvailable) {
+    if (!shownData.weatherAvailable) {
         drawCenteredText("NO DATA", 19, white);
         return;
     }
 
-    drawLargeTemperature(currentTempC, 1, 16, white);
-    drawWeatherIcon(53, 21, currentWeatherCode, 1);
+    drawLargeTemperature(shownData.currentTempC, 1, 16, white);
+    drawWeatherIcon(53, 21, shownData.currentWeatherCode, 1);
 
     char infoLine[20];
-    snprintf(infoLine, sizeof(infoLine), "H%d%% W%d", currentHumidity, currentWind);
+    snprintf(infoLine, sizeof(infoLine), "H%d%% W%d", shownData.currentHumidity, shownData.currentWind);
     int infoWidth = (int)strlen(infoLine) * 4 - 1;
     drawTinyText(infoLine, max(0, (64 - infoWidth) / 2), 27, cyan);
 }
@@ -1209,6 +1215,40 @@ static void refreshData(bool includeStocks) {
     if (includeStocks) fetchStockQuotes();
     updateFinalGameLifecycle();
     buildSportsTicker();
+}
+
+// Runs on core 0. Every DATA_FETCH_INTERVAL_MS it refreshes fetchedData, then hands it to
+// loop() and waits until loop() has copied it before fetching again.
+static void fetchTask(void*) {
+    TickType_t lastWake = xTaskGetTickCount();
+    for (;;) {
+        vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(DATA_FETCH_INTERVAL_MS));
+        refreshData(millis() - lastStockFetchMs >= STOCK_FETCH_INTERVAL_MS);
+        fetchedDataReady = true;
+        while (fetchedDataReady) vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+// Copies fetchedData into shownData. Only called while the fetch task is not writing to it.
+static void applyFetchedData() {
+    UpperGameItem previousGame = {};
+    bool hadPreviousGame = shownData.upperGameCount > 0;
+    if (hadPreviousGame) previousGame = shownData.upperGames[upperGameIndex % shownData.upperGameCount];
+
+    shownData = fetchedData;
+    sportsTickerPixelWidth = (int)strlen(shownData.sportsTicker) * 6;
+    upperGameIndex = shownData.upperGameCount > 0 ? upperGameIndex % shownData.upperGameCount : 0;
+
+    // Stay on the same game after a refresh if it is still in the rotation.
+    for (int i = 0; hadPreviousGame && i < shownData.upperGameCount; i++) {
+        const UpperGameItem& game = shownData.upperGames[i];
+        if (game.sport == previousGame.sport &&
+            strcmp(game.awayAbbr, previousGame.awayAbbr) == 0 &&
+            strcmp(game.homeAbbr, previousGame.homeAbbr) == 0) {
+            upperGameIndex = i;
+            break;
+        }
+    }
 }
 
 static void drawCurrentPage() {
@@ -1223,7 +1263,7 @@ static void advancePage() {
         displayPage = PAGE_FORECAST;
     } else if (displayPage == PAGE_FORECAST) {
         displayPage = PAGE_SPORTS;
-    } else if (upperGameCount > 0 && upperGameIndex + 1 < upperGameCount) {
+    } else if (shownData.upperGameCount > 0 && upperGameIndex + 1 < shownData.upperGameCount) {
         upperGameIndex++;
     } else {
         upperGameIndex = 0;
@@ -1302,32 +1342,23 @@ void setup() {
     dma_display->setBrightness8(50);
     dma_display->clearScreen();
 
+    // First load runs here, before the rotation starts; later refreshes run in fetchTask.
     refreshData(true);
-    lastDataFetchMs = millis();
+    applyFetchedData();
     lastPageChangeMs = millis();
     drawWeatherPage(false);
+
+    // 16 KB stack covers TLS and JSON parsing. Core 0 is shared with the Wi-Fi stack;
+    // loop() and all drawing stay on core 1.
+    xTaskCreatePinnedToCore(fetchTask, "fetchTask", 16384, nullptr, 1, nullptr, 0);
 }
 
 void loop() {
     unsigned long nowMs = millis();
 
-    if (nowMs - lastDataFetchMs >= DATA_FETCH_INTERVAL_MS) {
-        lastDataFetchMs = nowMs;
-        UpperGameItem previousGame = {};
-        bool hadPreviousGame = upperGameCount > 0;
-        if (hadPreviousGame) previousGame = upperGames[upperGameIndex % upperGameCount];
-
-        refreshData(nowMs - lastStockFetchMs >= STOCK_FETCH_INTERVAL_MS);
-
-        // Stay on the same game after a refresh if it is still in the rotation.
-        for (int i = 0; hadPreviousGame && i < upperGameCount; i++) {
-            if (upperGames[i].sport == previousGame.sport &&
-                strcmp(upperGames[i].awayAbbr, previousGame.awayAbbr) == 0 &&
-                strcmp(upperGames[i].homeAbbr, previousGame.homeAbbr) == 0) {
-                upperGameIndex = i;
-                break;
-            }
-        }
+    if (fetchedDataReady) {
+        applyFetchedData();
+        fetchedDataReady = false;
         drawCurrentPage();
     }
 
