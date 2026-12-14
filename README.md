@@ -14,8 +14,8 @@ Firmware for a Waveshare ESP32-S3 driving one 64x32 HUB75 RGB LED matrix. It rot
 
 The display changes pages every 10 seconds:
 
-1. Calgary current conditions and local clock
-2. Calgary four-day forecast
+1. Current conditions from your Weather Underground station, plus the local clock
+2. Four-day forecast (today plus three days) for the station's location
 3. Sports screens
 
 Sports feeds refresh about once per minute. NFL, NHL, NBA, and MLB games use a compact screen with team abbreviations, start time or score, and game status. When an F1 event is on today's ESPN scoreboard, an F1 leaderboard screen shows the top two positions.
@@ -39,16 +39,19 @@ Stock prices are requested from Yahoo Finance's chart endpoint without an API ke
 
 ## Data sources
 
-- NHL scores: `https://api-web.nhle.com/v1/score/now`
+- NHL scores: `https://api-web.nhle.com/v1/score/YYYY-MM-DD` for Calgary's local date
 - NFL scoreboard: `https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard`
 - NBA scoreboard: `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard`
 - MLB scoreboard: `https://site.api.espn.com/apis/site/v2/sports/baseball/mlb/scoreboard`
 - F1 leaderboard: `https://site.api.espn.com/apis/site/v2/sports/racing/f1/scoreboard`
-- Calgary weather and forecast: Open-Meteo
+- Current conditions: your Weather Underground personal weather station (`api.weather.com/v2/pws/observations/current`), every 2 minutes
+- Weather icon and forecast: Weather Underground 5-day forecast for the station's coordinates (`api.weather.com/v3/wx/forecast/daily/5day`), every 30 minutes
+
+A Weather Underground PWS API key allows 1,500 calls a day; these intervals use about 770.
 
 ## Configure, build, upload, and monitor
 
-1. Set `WIFI_SSID` and `WIFI_PASSWORD` in `include/secrets.h`. That file is ignored by Git and should not be committed.
+1. Set `WIFI_SSID`, `WIFI_PASSWORD`, `WU_STATION_ID` and `WU_API_KEY` in `include/secrets.h`. The API key is the 32-character key from wunderground.com → My Profile → API Keys, not the station upload key. That file is ignored by Git and should not be committed.
 2. Build with PlatformIO:
 
    ```powershell

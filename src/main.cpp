@@ -1062,36 +1062,139 @@ void drawUpperSportsScreen() {
     drawSportsTicker();
 }
 
-void fetchWeather() {
+// Weather comes from Weather Underground: current conditions from the user's personal
+// weather station, and the icon and daily forecast for the station's location.
+// A PWS API key allows 1,500 calls a day, so the two are polled on their own timers
+// (720 + 48 calls a day) rather than on every 60-second refresh.
+static const unsigned long WU_STATION_INTERVAL_MS = 120000UL;    // 2 minutes
+static const unsigned long WU_FORECAST_INTERVAL_MS = 1800000UL;  // 30 minutes
+static unsigned long lastStationFetchMs = 0;
+static unsigned long lastForecastFetchMs = 0;
+static bool stationFetchedOnce = false;
+static bool forecastFetchedOnce = false;
+static double stationLat = 51.0447;    // Calgary until the station reports its position
+static double stationLon = -114.0719;
+
+// Maps a Weather Underground / weather.com icon code (0-47) to the WMO weather code
+// that drawWeatherIcon() understands.
+static int wmoFromWuIcon(int icon) {
+    switch (icon) {
+        case 31: case 32: case 36:                    return 0;   // clear, sunny, hot
+        case 23: case 24: case 25: case 33: case 34:  return 1;   // fair, breezy, windy, frigid
+        case 29: case 30:                             return 2;   // partly cloudy
+        case 26: case 27: case 28: case 44:           return 3;   // cloudy, mostly cloudy, n/a
+        case 19: case 20: case 21: case 22:           return 45;  // dust, fog, haze, smoke
+        case 9:                                       return 51;  // drizzle
+        case 8:                                       return 56;  // freezing drizzle
+        case 12:                                      return 63;  // rain
+        case 40:                                      return 65;  // heavy rain
+        case 6: case 7: case 10:                      return 66;  // rain-sleet, wintry mix, freezing rain
+        case 5: case 13:                              return 71;  // rain-snow, flurries
+        case 16:                                      return 73;  // snow
+        case 15: case 42: case 43:                    return 75;  // blowing snow, heavy snow, blizzard
+        case 18:                                      return 77;  // sleet
+        case 11: case 39: case 45:                    return 80;  // showers
+        case 14: case 41: case 46:                    return 85;  // snow showers
+        case 17: case 35:                             return 96;  // hail
+        case 0: case 1: case 2: case 3: case 4:
+        case 37: case 38: case 47:                    return 95;  // thunderstorms
+        default:                                      return 3;
+    }
+}
+
+static bool fetchStationConditions() {
+    String url = String("https://api.weather.com/v2/pws/observations/current?stationId=") + WU_STATION_ID +
+                 "&format=json&units=m&numericPrecision=decimal&apiKey=" + WU_API_KEY;
+    JsonDocument filter;
+    filter["observations"][0]["lat"] = true;
+    filter["observations"][0]["lon"] = true;
+    filter["observations"][0]["humidity"] = true;
+    filter["observations"][0]["metric"]["temp"] = true;
+    filter["observations"][0]["metric"]["windSpeed"] = true;
     JsonDocument doc;
-    if (!fetchJson("https://api.open-meteo.com/v1/forecast?latitude=51.0447&longitude=-114.0719&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=4&timezone=America%2FEdmonton",
-                   doc, nullptr, "Weather")) return;
+    if (!fetchJson(url, doc, &filter, "WU station")) return false;
+
+    JsonObject obs = doc["observations"][0];
+    if (obs.isNull() || obs["metric"]["temp"].isNull()) {
+        Serial.println("WU station: no current observation (station offline?)");
+        return false;
+    }
+    fetchedData.currentTempC = (int)round(obs["metric"]["temp"].as<double>());
+    fetchedData.currentHumidity = (int)round(obs["humidity"] | 0.0);
+    fetchedData.currentWind = (int)round(obs["metric"]["windSpeed"] | 0.0);
+    if (!obs["lat"].isNull() && !obs["lon"].isNull()) {
+        stationLat = obs["lat"].as<double>();
+        stationLon = obs["lon"].as<double>();
+    }
     fetchedData.weatherAvailable = true;
-    int wc = doc["current"]["weather_code"] | 0;
-    fetchedData.currentWeatherCode = wc;
-    fetchedData.currentTempC = (int)round((float)(doc["current"]["temperature_2m"] | 0.0));
-    fetchedData.currentHumidity = doc["current"]["relative_humidity_2m"] | 0;
-    fetchedData.currentWind = (int)round((float)(doc["current"]["wind_speed_10m"] | 0.0));
-    const char* dayNames[] = {"SU", "MO", "TU", "WE", "TH", "FR", "SA"};
-    auto weekdayFromIso = [](const char* isoDate) -> int {
-        if (!isoDate || strlen(isoDate) < 10) return 0;
-        int y = atoi(isoDate), m = atoi(isoDate + 5), d = atoi(isoDate + 8);
-        static const int offsets[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
-        if (m < 3) y--;
-        return (y + y / 4 - y / 100 + y / 400 + offsets[m - 1] + d) % 7;
+    Serial.printf("WU station: %dC, %d%% humidity, wind %d km/h\n",
+                  fetchedData.currentTempC, fetchedData.currentHumidity, fetchedData.currentWind);
+    return true;
+}
+
+static bool fetchWuForecast() {
+    char geocode[40];
+    snprintf(geocode, sizeof(geocode), "%.4f,%.4f", stationLat, stationLon);
+    String url = String("https://api.weather.com/v3/wx/forecast/daily/5day?geocode=") + geocode +
+                 "&format=json&units=m&language=en-US&apiKey=" + WU_API_KEY;
+    JsonDocument filter;
+    filter["dayOfWeek"] = true;
+    filter["calendarDayTemperatureMax"] = true;
+    filter["calendarDayTemperatureMin"] = true;
+    filter["temperatureMax"] = true;
+    filter["temperatureMin"] = true;
+    filter["daypart"][0]["iconCode"] = true;
+    JsonDocument doc;
+    if (!fetchJson(url, doc, &filter, "WU forecast")) return false;
+
+    JsonArray days = doc["dayOfWeek"];
+    JsonArray calMax = doc["calendarDayTemperatureMax"];
+    JsonArray calMin = doc["calendarDayTemperatureMin"];
+    JsonArray periodMax = doc["temperatureMax"];
+    JsonArray periodMin = doc["temperatureMin"];
+    // Two parts per day (day, night). Today's day part is null once it is evening.
+    JsonArray icons = doc["daypart"][0]["iconCode"];
+    if (days.size() == 0) return false;
+
+    auto iconForDay = [&](int i) -> int {
+        JsonVariant day = icons[i * 2];
+        return day.isNull() ? (icons[i * 2 + 1] | 44) : day.as<int>();
     };
-    JsonArray codes = doc["daily"]["weather_code"].as<JsonArray>();
-    JsonArray highs = doc["daily"]["temperature_2m_max"].as<JsonArray>();
-    JsonArray lows = doc["daily"]["temperature_2m_min"].as<JsonArray>();
-    JsonArray dates = doc["daily"]["time"].as<JsonArray>();
-    fetchedData.forecastDayCount = min(4, (int)codes.size());
+    auto tempOr = [](JsonVariant preferred, JsonVariant fallback) -> int {
+        JsonVariant v = preferred.isNull() ? fallback : preferred;
+        return (int)round(v | 0.0);
+    };
+
+    fetchedData.currentWeatherCode = wmoFromWuIcon(iconForDay(0));
+    fetchedData.forecastDayCount = min(4, (int)days.size());
     for (int i = 0; i < fetchedData.forecastDayCount; i++) {
-        fetchedData.forecastCodes[i] = codes[i] | 0;
-        fetchedData.forecastHighs[i] = (int)round((float)(highs[i] | 0.0));
-        fetchedData.forecastLows[i] = (int)round((float)(lows[i] | 0.0));
-        const char* date = dates[i] | "";
-        if (i == 0) strlcpy(fetchedData.forecastDays[i], "TD", sizeof(fetchedData.forecastDays[i]));
-        else strlcpy(fetchedData.forecastDays[i], dayNames[weekdayFromIso(date)], sizeof(fetchedData.forecastDays[i]));
+        fetchedData.forecastCodes[i] = wmoFromWuIcon(iconForDay(i));
+        fetchedData.forecastHighs[i] = tempOr(calMax[i], periodMax[i]);
+        fetchedData.forecastLows[i] = tempOr(calMin[i], periodMin[i]);
+        char* label = fetchedData.forecastDays[i];
+        if (i == 0) {
+            strlcpy(label, "TD", sizeof(fetchedData.forecastDays[i]));
+        } else {
+            const char* name = days[i] | "--";  // "Monday" -> "MO"
+            label[0] = (char)toupper((unsigned char)name[0]);
+            label[1] = name[0] ? (char)toupper((unsigned char)name[1]) : '\0';
+            label[2] = '\0';
+        }
+    }
+    Serial.printf("WU forecast: %d days, today icon %d\n", fetchedData.forecastDayCount, iconForDay(0));
+    return true;
+}
+
+void fetchWeather() {
+    unsigned long now = millis();
+    if (!stationFetchedOnce || now - lastStationFetchMs >= WU_STATION_INTERVAL_MS) {
+        lastStationFetchMs = now;
+        stationFetchedOnce = fetchStationConditions() || stationFetchedOnce;
+    }
+    // The forecast uses the station's coordinates, so it runs after the station fetch.
+    if (!forecastFetchedOnce || now - lastForecastFetchMs >= WU_FORECAST_INTERVAL_MS) {
+        lastForecastFetchMs = now;
+        forecastFetchedOnce = fetchWuForecast() || forecastFetchedOnce;
     }
 }
 
