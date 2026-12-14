@@ -91,16 +91,19 @@ struct ScreenData {
     bool weatherAvailable = false;
     int currentTempC = 0;
     int currentWeatherCode = 0;
+    bool currentIsNight = false;
+    char currentCondition[32] = "";  // e.g. "PARTLY CLOUDY"
     int currentHumidity = 0;
     int currentWind = 0;
     int forecastCodes[4] = {};
+    bool forecastIsNight[4] = {};
     int forecastHighs[4] = {};
     int forecastLows[4] = {};
     char forecastDays[4][4] = {"TOD", "MON", "TUE", "WED"};
     int forecastDayCount = 0;
     char f1Rows[3][24] = {"F1 DATA UNAVAILABLE", "", ""};
     int f1RowCount = 0;
-    char sportsTicker[1400] = "NO SPORTS SCORES   ";
+    char sportsTicker[2000] = "";
 };
 static ScreenData fetchedData;  // written only by the fetch task
 static ScreenData shownData;    // read only by loop()
@@ -128,11 +131,13 @@ static bool cachedHomeLogoLoaded = false;
 
 const unsigned long DATA_FETCH_INTERVAL_MS = 60000;
 const unsigned long SCREEN_ROTATE_INTERVAL_MS = 10000;
+// The two weather pages show at boot, then once every 15 minutes between sports screens.
+const unsigned long WEATHER_PAGES_INTERVAL_MS = 900000UL;
 
 enum DisplayPage { PAGE_CURRENT_WEATHER, PAGE_FORECAST, PAGE_SPORTS };
 DisplayPage displayPage = PAGE_CURRENT_WEATHER;
 unsigned long lastPageChangeMs = 0;
-char defaultTicker[700] = "SU -- CAD | MTY -- CAD | CALGARY FORECAST   ";
+unsigned long lastWeatherPagesMs = 0;  // when the weather pages last started
 int sportsTickerPixelWidth = 0;
 int sportsTickerX = PANEL_RES_X;
 float tickerSubpixel = 0.0f;
@@ -536,9 +541,9 @@ static bool readBody(HTTPClient& http, String& body, const char* label) {
     return expected < 0 || (int)body.length() == expected;
 }
 
-// GETs a URL and parses the JSON body. When a filter is given, only those fields are kept.
-static bool fetchJson(const String& url, JsonDocument& doc, const JsonDocument* filter,
-                      const char* label, const char* userAgent = DEFAULT_USER_AGENT) {
+// GETs a URL and returns the whole response body.
+static bool fetchText(const String& url, String& body, const char* label,
+                      const char* userAgent = DEFAULT_USER_AGENT) {
     if (WiFi.status() != WL_CONNECTED) return false;
     WiFiClientSecure client;
     client.setInsecure();
@@ -557,10 +562,16 @@ static bool fetchJson(const String& url, JsonDocument& doc, const JsonDocument* 
         http.end();
         return false;
     }
-    String payload;
-    bool complete = readBody(http, payload, label);
+    bool complete = readBody(http, body, label);
     http.end();
-    if (!complete) return false;
+    return complete;
+}
+
+// GETs a URL and parses the JSON body. When a filter is given, only those fields are kept.
+static bool fetchJson(const String& url, JsonDocument& doc, const JsonDocument* filter,
+                      const char* label, const char* userAgent = DEFAULT_USER_AGENT) {
+    String payload;
+    if (!fetchText(url, payload, label, userAgent)) return false;
     DeserializationError err = filter
         ? deserializeJson(doc, payload, DeserializationOption::Filter(filter->as<JsonVariantConst>()),
                           DeserializationOption::NestingLimit(25))
@@ -570,6 +581,121 @@ static bool fetchJson(const String& url, JsonDocument& doc, const JsonDocument* 
         return false;
     }
     return true;
+}
+
+// The panel's built-in font only has ASCII, so curly quotes, dashes and accented letters
+// in feed text are replaced with their plain equivalents.
+static const char* asciiForCodepoint(uint32_t cp) {
+    static char single[2] = "";
+    switch (cp) {
+        case 0x2018: case 0x2019: case 0x201A: case 0x201B: case 0x2032: return "'";
+        case 0x201C: case 0x201D: case 0x201E: case 0x2033:              return "\"";
+        case 0x2010: case 0x2011: case 0x2012: case 0x2013: case 0x2014: case 0x2212: return "-";
+        case 0x2026: return "...";
+        case 0x00A0: case 0x2009: case 0x202F: return " ";
+        case 0x00B0: return " ";  // degree sign
+    }
+    if (cp >= 0xC0 && cp <= 0xFF) {  // Latin-1 accented letters -> base letter
+        static const char base[] = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTsaaaaaaaceeeeiiiidnooooo/ouuuuyty";
+        single[0] = base[cp - 0xC0];
+        return single;
+    }
+    return "";
+}
+
+// Converts UTF-8 text with HTML entities into plain ASCII for the ticker.
+static void toTickerText(const char* in, char* out, size_t outSize) {
+    static const struct { const char* name; const char* text; } entities[] = {
+        {"&amp;", "&"}, {"&quot;", "\""}, {"&apos;", "'"},
+        {"&lt;", "<"}, {"&gt;", ">"}, {"&nbsp;", " "}};
+    size_t o = 0;
+    auto put = [&](const char* s) { while (*s && o + 1 < outSize) out[o++] = *s++; };
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(in);
+    while (*p && o + 1 < outSize) {
+        if (*p == '&' && p[1] == '#') {  // numeric entity: &#8216; or &#x2018;
+            const char* s = reinterpret_cast<const char*>(p) + 2;
+            bool hex = (*s == 'x' || *s == 'X');
+            char* endPtr = nullptr;
+            unsigned long cp = strtoul(hex ? s + 1 : s, &endPtr, hex ? 16 : 10);
+            if (endPtr && *endPtr == ';' && endPtr != (hex ? s + 1 : s)) {
+                if (cp < 0x80) { if (cp >= 0x20) out[o++] = (char)cp; }
+                else put(asciiForCodepoint(cp));
+                p = reinterpret_cast<const unsigned char*>(endPtr + 1);
+            } else {
+                out[o++] = (char)*p++;
+            }
+        } else if (*p == '&') {
+            bool matched = false;
+            for (const auto& e : entities) {
+                size_t n = strlen(e.name);
+                if (strncmp(reinterpret_cast<const char*>(p), e.name, n) == 0) {
+                    put(e.text);
+                    p += n;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) out[o++] = (char)*p++;
+        } else if (*p < 0x80) {
+            out[o++] = (*p == '\n' || *p == '\r' || *p == '\t') ? ' ' : (char)*p;
+            p++;
+        } else {
+            uint32_t cp;
+            int extra;
+            if ((*p & 0xE0) == 0xC0)      { cp = *p & 0x1F; extra = 1; }
+            else if ((*p & 0xF0) == 0xE0) { cp = *p & 0x0F; extra = 2; }
+            else if ((*p & 0xF8) == 0xF0) { cp = *p & 0x07; extra = 3; }
+            else { p++; continue; }  // stray continuation byte
+            p++;
+            for (int i = 0; i < extra && (*p & 0xC0) == 0x80; i++) cp = (cp << 6) | (*p++ & 0x3F);
+            put(asciiForCodepoint(cp));
+        }
+    }
+    out[o] = '\0';
+}
+
+// News headlines for the ticker, from an RSS feed: Google News top stories for Canada.
+// (CBC's own feeds time out from the ESP32.) For local news, Global News Calgary is an
+// alternative (not yet tested on the board):
+// https://globalnews.ca/calgary/feed/
+static const char* NEWS_FEED_URL = "https://news.google.com/rss?hl=en-CA&gl=CA&ceid=CA:en";
+static const unsigned long NEWS_INTERVAL_MS = 900000UL;  // 15 minutes
+static const int MAX_HEADLINES = 5;
+static char headlines[MAX_HEADLINES][160];
+static int headlineCount = 0;
+static unsigned long lastNewsFetchMs = 0;
+static bool newsFetchedOnce = false;
+
+static void fetchHeadlines() {
+    if (newsFetchedOnce && millis() - lastNewsFetchMs < NEWS_INTERVAL_MS) return;
+    lastNewsFetchMs = millis();
+    String body;
+    if (!fetchText(NEWS_FEED_URL, body, "News")) return;
+
+    // Each story is an <item> whose <title> is usually wrapped in CDATA.
+    int count = 0;
+    int pos = 0;
+    while (count < MAX_HEADLINES) {
+        int item = body.indexOf("<item>", pos);
+        if (item < 0) break;
+        int start = body.indexOf("<title>", item);
+        int end = start < 0 ? -1 : body.indexOf("</title>", start);
+        if (end < 0) break;
+        String title = body.substring(start + 7, end);
+        title.trim();
+        if (title.startsWith("<![CDATA[")) {
+            title.remove(0, 9);
+            if (title.endsWith("]]>")) title.remove(title.length() - 3);
+        }
+        toTickerText(title.c_str(), headlines[count], sizeof(headlines[count]));
+        if (headlines[count][0]) count++;
+        pos = end;
+    }
+    if (count > 0) {
+        headlineCount = count;
+        newsFetchedOnce = true;
+    }
+    Serial.printf("News: %d headlines\n", count);
 }
 
 // Appends ?dates=YYYYMMDD (or &dates=...) for today's local date.
@@ -991,39 +1117,50 @@ void fetchStockQuotes() {
     lastStockFetchMs = millis();
 }
 
+// Adds " | text" to the ticker (no separator before the first segment) if it fits.
+static void appendTickerSegment(size_t& used, const char* text) {
+    char* ticker = fetchedData.sportsTicker;
+    const size_t size = sizeof(fetchedData.sportsTicker);
+    size_t separator = used ? 3 : 0;
+    size_t len = strlen(text);
+    if (!len || used + separator + len >= size) return;
+    if (separator) memcpy(ticker + used, " | ", separator);
+    memcpy(ticker + used + separator, text, len);
+    used += separator + len;
+    ticker[used] = '\0';
+}
+
+// Ticker order: stock prices, current conditions, recent final scores, news headlines.
 void buildSportsTicker() {
     size_t used = 0;
-    if (suncorPriceValid) used = snprintf(defaultTicker, sizeof(defaultTicker), "SU %.2f CAD", suncorPrice);
-    else used = snprintf(defaultTicker, sizeof(defaultTicker), "SU -- CAD");
-    if (mtyPriceValid && used < sizeof(defaultTicker))
-        used += snprintf(defaultTicker + used, sizeof(defaultTicker) - used, " | MTY %.2f CAD", mtyPrice);
-    else if (used < sizeof(defaultTicker))
-        used += snprintf(defaultTicker + used, sizeof(defaultTicker) - used, " | MTY -- CAD");
-    if (used < sizeof(defaultTicker))
-        used += snprintf(defaultTicker + used, sizeof(defaultTicker) - used, " | CALGARY");
-    for (int i = 0; i < fetchedData.forecastDayCount && used < sizeof(defaultTicker); ++i) {
-        used += snprintf(defaultTicker + used, sizeof(defaultTicker) - used, " %s %d/%d",
-                         fetchedData.forecastDays[i], fetchedData.forecastHighs[i], fetchedData.forecastLows[i]);
+    fetchedData.sportsTicker[0] = '\0';
+    char segment[200];
+
+    if (suncorPriceValid) snprintf(segment, sizeof(segment), "SU %.2f CAD", suncorPrice);
+    else strlcpy(segment, "SU -- CAD", sizeof(segment));
+    appendTickerSegment(used, segment);
+    if (mtyPriceValid) snprintf(segment, sizeof(segment), "MTY %.2f CAD", mtyPrice);
+    else strlcpy(segment, "MTY -- CAD", sizeof(segment));
+    appendTickerSegment(used, segment);
+
+    if (fetchedData.weatherAvailable) {
+        snprintf(segment, sizeof(segment), "CALGARY %dC %s", fetchedData.currentTempC, fetchedData.currentCondition);
+        appendTickerSegment(used, segment);
     }
 
-    strlcpy(fetchedData.sportsTicker, defaultTicker, sizeof(fetchedData.sportsTicker));
-    used = strlen(fetchedData.sportsTicker);
     const time_t now = time(nullptr);
-    for (int i = 0; i < finalGameRecordCount && used < sizeof(fetchedData.sportsTicker); ++i) {
+    for (int i = 0; i < finalGameRecordCount; ++i) {
         const FinalGameRecord& record = finalGameRecords[i];
         if (now < record.firstFinalSeenAt || now - record.firstFinalSeenAt < FINAL_SCREEN_DURATION_SECONDS ||
             !hasSportsTicker(record.sport)) continue;
-        char event[96];
-        snprintf(event, sizeof(event), " | %s %s %d vs %s %d %s", leagueName(record.sport),
+        snprintf(segment, sizeof(segment), "%s %s %d vs %s %d %s", leagueName(record.sport),
                  record.game.awayAbbr, record.game.awayScore,
                  record.game.homeAbbr, record.game.homeScore,
                  strcmp(record.game.periodStr, "OT") == 0 ? "F-OT" : "F");
-        size_t eventLen = strlen(event);
-        if (used + eventLen >= sizeof(fetchedData.sportsTicker) - 1) break;
-        memcpy(fetchedData.sportsTicker + used, event, eventLen);
-        used += eventLen;
-        fetchedData.sportsTicker[used] = '\0';
+        appendTickerSegment(used, segment);
     }
+
+    for (int i = 0; i < headlineCount; ++i) appendTickerSegment(used, headlines[i]);
 }
 
 void drawSportsTicker() {
@@ -1102,6 +1239,11 @@ static int wmoFromWuIcon(int icon) {
     }
 }
 
+// Night versions of clear, fair, partly/mostly cloudy and scattered-shower icons.
+static bool isNightIcon(int icon) {
+    return icon == 27 || icon == 29 || icon == 31 || icon == 33 || icon == 45 || icon == 46 || icon == 47;
+}
+
 static bool fetchStationConditions() {
     String url = String("https://api.weather.com/v2/pws/observations/current?stationId=") + WU_STATION_ID +
                  "&format=json&units=m&numericPrecision=decimal&apiKey=" + WU_API_KEY;
@@ -1144,6 +1286,7 @@ static bool fetchWuForecast() {
     filter["temperatureMax"] = true;
     filter["temperatureMin"] = true;
     filter["daypart"][0]["iconCode"] = true;
+    filter["daypart"][0]["wxPhraseLong"] = true;
     JsonDocument doc;
     if (!fetchJson(url, doc, &filter, "WU forecast")) return false;
 
@@ -1154,12 +1297,16 @@ static bool fetchWuForecast() {
     JsonArray periodMin = doc["temperatureMin"];
     // Two parts per day (day, night). Today's day part is null once it is evening.
     JsonArray icons = doc["daypart"][0]["iconCode"];
+    JsonArray phrases = doc["daypart"][0]["wxPhraseLong"];
     if (days.size() == 0) return false;
 
-    auto iconForDay = [&](int i) -> int {
-        JsonVariant day = icons[i * 2];
-        return day.isNull() ? (icons[i * 2 + 1] | 44) : day.as<int>();
-    };
+    auto partForDay = [&](int i) -> int { return icons[i * 2].isNull() ? i * 2 + 1 : i * 2; };
+    auto iconForDay = [&](int i) -> int { return icons[partForDay(i)] | 44; };
+
+    // The current day part's phrase ("Partly Cloudy") becomes the ticker's condition text.
+    toTickerText(phrases[partForDay(0)] | "", fetchedData.currentCondition, sizeof(fetchedData.currentCondition));
+    for (char* c = fetchedData.currentCondition; *c; ++c) *c = (char)toupper((unsigned char)*c);
+    fetchedData.currentIsNight = isNightIcon(iconForDay(0));
     auto tempOr = [](JsonVariant preferred, JsonVariant fallback) -> int {
         JsonVariant v = preferred.isNull() ? fallback : preferred;
         return (int)round(v | 0.0);
@@ -1169,6 +1316,7 @@ static bool fetchWuForecast() {
     fetchedData.forecastDayCount = min(4, (int)days.size());
     for (int i = 0; i < fetchedData.forecastDayCount; i++) {
         fetchedData.forecastCodes[i] = wmoFromWuIcon(iconForDay(i));
+        fetchedData.forecastIsNight[i] = isNightIcon(iconForDay(i));
         fetchedData.forecastHighs[i] = tempOr(calMax[i], periodMax[i]);
         fetchedData.forecastLows[i] = tempOr(calMin[i], periodMin[i]);
         char* label = fetchedData.forecastDays[i];
@@ -1198,7 +1346,24 @@ void fetchWeather() {
     }
 }
 
-void drawWeatherIcon(int cx, int cy, int code, int scale) {
+// Crescent moon (5x5 pixels at scale 1) centred on (x, y); clear nights get two stars.
+static void drawMoon(int x, int y, int scale, bool stars) {
+    static const uint8_t rows[5] = {0b01110, 0b11000, 0b11000, 0b11000, 0b01110};
+    uint16_t moon = dma_display->color565(215, 220, 240);
+    for (int row = 0; row < 5; row++) {
+        for (int col = 0; col < 5; col++) {
+            if (rows[row] & (1 << (4 - col)))
+                dma_display->fillRect(x + (col - 2) * scale, y + (row - 2) * scale, scale, scale, moon);
+        }
+    }
+    if (stars) {
+        uint16_t star = dma_display->color565(150, 160, 200);
+        dma_display->fillRect(x + 3 * scale, y - 2 * scale, scale, scale, star);
+        dma_display->fillRect(x + 2 * scale, y + 1 * scale, scale, scale, star);
+    }
+}
+
+void drawWeatherIcon(int cx, int cy, int code, int scale, bool night) {
     uint16_t sun = dma_display->color565(255, 225, 20);
     uint16_t cloud = dma_display->color565(220, 235, 245);
     uint16_t rain = dma_display->color565(40, 185, 255);
@@ -1210,10 +1375,13 @@ void drawWeatherIcon(int cx, int cy, int code, int scale) {
     bool thunder = code >= 95;
 
     if (!cloudy || code <= 2) {
-        int sr = scale;
-        dma_display->fillCircle(cx - (cloudy ? 2 * scale : 0), cy - scale, sr, sun);
         int sx = cx - (cloudy ? 2 * scale : 0);
-        for (int d = -2; d <= 2; d += 4) {
+        if (night) {
+            drawMoon(sx, cy - scale, scale, !cloudy);
+        } else {
+            dma_display->fillCircle(sx, cy - scale, scale, sun);
+        }
+        for (int d = -2; d <= 2 && !night; d += 4) {
             dma_display->drawFastHLine(sx + d * scale, cy - scale, 2 * scale + 1, sun);
             dma_display->drawFastVLine(sx, cy - scale + d * scale, 2 * scale + 1, sun);
         }
@@ -1328,7 +1496,7 @@ void drawWeatherPage(bool forecast) {
             dma_display->setTextColor(white);
             dma_display->setCursor(cx - 6, 0);
             dma_display->print(shownData.forecastDays[i]);
-            drawWeatherIcon(cx, 13, shownData.forecastCodes[i], 1);
+            drawWeatherIcon(cx, 13, shownData.forecastCodes[i], 1, shownData.forecastIsNight[i]);
             char high[5], low[5];
             snprintf(high, sizeof(high), "%d", shownData.forecastHighs[i]);
             snprintf(low, sizeof(low), "%d", shownData.forecastLows[i]);
@@ -1350,7 +1518,7 @@ void drawWeatherPage(bool forecast) {
     }
 
     drawLargeTemperature(shownData.currentTempC, 1, 16, white);
-    drawWeatherIcon(53, 21, shownData.currentWeatherCode, 1);
+    drawWeatherIcon(53, 21, shownData.currentWeatherCode, 1, shownData.currentIsNight);
 
     char infoLine[20];
     snprintf(infoLine, sizeof(infoLine), "H%d%% W%d", shownData.currentHumidity, shownData.currentWind);
@@ -1361,6 +1529,7 @@ static void refreshData(bool includeStocks) {
     fetchWeather();
     fetchSportsGames();
     if (includeStocks) fetchStockQuotes();
+    fetchHeadlines();
     updateFinalGameLifecycle();
     buildSportsTicker();
 }
@@ -1412,16 +1581,25 @@ static void drawCurrentPage() {
 }
 
 // Current weather -> forecast -> each sports screen -> back to current weather.
+static void startWeatherPages() {
+    displayPage = PAGE_CURRENT_WEATHER;
+    lastWeatherPagesMs = millis();
+}
+
+// Sports screens loop continuously. Once 15 minutes have passed since the weather pages
+// last showed, current weather and forecast show once, then sports resume at the next
+// game. With no games today the two weather pages simply alternate.
 static void advancePage() {
+    bool haveGames = shownData.upperGameCount > 0;
+    bool weatherDue = millis() - lastWeatherPagesMs >= WEATHER_PAGES_INTERVAL_MS;
     if (displayPage == PAGE_CURRENT_WEATHER) {
         displayPage = PAGE_FORECAST;
     } else if (displayPage == PAGE_FORECAST) {
-        displayPage = PAGE_SPORTS;
-    } else if (shownData.upperGameCount > 0 && upperGameIndex + 1 < shownData.upperGameCount) {
-        upperGameIndex++;
+        if (haveGames) displayPage = PAGE_SPORTS;
+        else startWeatherPages();
     } else {
-        upperGameIndex = 0;
-        displayPage = PAGE_CURRENT_WEATHER;
+        if (haveGames) upperGameIndex = (upperGameIndex + 1) % shownData.upperGameCount;
+        if (weatherDue || !haveGames) startWeatherPages();
     }
     drawCurrentPage();
 }
@@ -1500,6 +1678,7 @@ void setup() {
     refreshData(true);
     applyFetchedData();
     lastPageChangeMs = millis();
+    startWeatherPages();
     drawWeatherPage(false);
 
     // 16 KB stack covers TLS and JSON parsing. Core 0 is shared with the Wi-Fi stack;

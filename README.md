@@ -12,11 +12,13 @@ Firmware for a Waveshare ESP32-S3 driving one 64x32 HUB75 RGB LED matrix. It rot
 
 ## Screens and timing
 
-The display changes pages every 10 seconds:
+The display changes pages every 10 seconds. At startup, and then once every 15 minutes, it shows the two weather pages; the rest of the time it loops through today's sports screens, resuming at the next game after the weather. On a day with no games the weather pages alternate.
 
 1. Current conditions from your Weather Underground station, plus the local clock
 2. Four-day forecast (today plus three days) for the station's location
 3. Sports screens
+
+Weather icons show a crescent moon instead of the sun at night (with two stars when clear).
 
 Sports feeds refresh about once per minute. NFL, NHL, NBA, and MLB games use a compact screen with team abbreviations, start time or score, and game status. When an F1 event is on today's ESPN scoreboard, an F1 leaderboard screen shows the top two positions.
 
@@ -28,12 +30,14 @@ Sports feeds refresh about once per minute. NFL, NHL, NBA, and MLB games use a c
 
 ## Ticker
 
-The yellow ticker scrolls at approximately 28 pixels per second. Its default segment contains:
+The yellow ticker scrolls along the bottom of the sports screens at approximately 28 pixels per second. In order, it contains:
 
 - Suncor (`SU`) and MTY stock prices in CAD
-- Calgary's four-day forecast highs and lows
+- Current conditions, e.g. `CALGARY -4C PARTLY CLOUDY`
+- Final scores from the last 24 hours (after their 10 minutes on a full screen)
+- Five news headlines from Google News top stories for Canada
 
-Eligible final scores are appended after the default segment, so they repeat between default ticker cycles. Pregame and live game updates are not included. Stock quotes refresh every 15 minutes; sports and weather data refresh about every minute.
+Pregame and live game updates are not included. Stock quotes and headlines refresh every 15 minutes, station readings every 2 minutes, and sports about every minute. Accented letters and curly quotes in headlines are shown as plain letters and straight quotes, because the panel's font is ASCII only.
 
 Stock prices are requested from Yahoo Finance's chart endpoint without an API key. This endpoint is unofficial and may be unavailable; a missing quote is shown as `--` until a later refresh succeeds.
 
@@ -46,6 +50,7 @@ Stock prices are requested from Yahoo Finance's chart endpoint without an API ke
 - F1 leaderboard: `https://site.api.espn.com/apis/site/v2/sports/racing/f1/scoreboard`
 - Current conditions: your Weather Underground personal weather station (`api.weather.com/v2/pws/observations/current`), every 2 minutes
 - Weather icon and forecast: Weather Underground 5-day forecast for the station's coordinates (`api.weather.com/v3/wx/forecast/daily/5day`), every 30 minutes
+- News headlines: Google News RSS, top stories for Canada (`news.google.com/rss?hl=en-CA&gl=CA&ceid=CA:en`), every 15 minutes. CBC's own feeds time out from the ESP32. For local news, Global News Calgary (`globalnews.ca/calgary/feed/`) is an alternative (not yet tested on the board); change `NEWS_FEED_URL` in `src/main.cpp`.
 
 A Weather Underground PWS API key allows 1,500 calls a day; these intervals use about 770.
 
