@@ -139,93 +139,50 @@ static const unsigned long STOCK_FETCH_INTERVAL_MS = 900000UL;
 static const time_t FINAL_SCREEN_DURATION_SECONDS = 600;
 static const time_t FINAL_TICKER_RETENTION_SECONDS = 86400;
 
-bool isCalgaryDstUtc(int year, int month, int day, int utcHour) {
-    // DST in Alberta: 2nd Sunday of March (09:00 UTC = 2:00 AM MST)
-    // to 1st Sunday of November (08:00 UTC = 2:00 AM MDT)
-    if (month < 3 || month > 11) return false;
-    if (month > 3 && month < 11) return true;
+// Alberta stopped changing clocks in 2026 and stays on UTC-6 all year.
+// POSIX TZ strings use the opposite sign, so UTC-6 is written as 6.
+static const char* CALGARY_TZ = "<-06>6";
 
-    // Zeller / Sakamoto weekday (0 = Sunday .. 6 = Saturday) for day 1 of month
-    static const int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
-    int y = year - (month < 3 ? 1 : 0);
-    int dowFirst = (y + y / 4 - y / 100 + y / 400 + t[month - 1] + 1) % 7;
-    int firstSunday = 1 + ((7 - dowFirst) % 7);
+// Converts an ISO-8601 UTC time ("YYYY-MM-DDTHH:MM...") to Calgary local time.
+static bool isoUtcToLocal(const char* isoUtc, struct tm& localTm) {
+    if (!isoUtc || strlen(isoUtc) < 16) return false;
+    int y = atoi(isoUtc), m = atoi(isoUtc + 5), d = atoi(isoUtc + 8);
+    int hr = atoi(isoUtc + 11), mn = atoi(isoUtc + 14);
+    if (y < 1970 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+    // Days since 1970-01-01 (civil-from-days inverse, valid for any Gregorian date).
+    y -= m <= 2;
+    long era = y / 400;
+    long yearOfEra = y - era * 400;
+    long dayOfYear = (153L * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    long dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear;
+    time_t utc = (time_t)(era * 146097L + dayOfEra - 719468L) * 86400 + hr * 3600 + mn * 60;
+    return localtime_r(&utc, &localTm) != nullptr;
+}
 
-    if (month == 3) {
-        int secondSunday = firstSunday + 7;
-        if (day < secondSunday) return false;
-        if (day > secondSunday) return true;
-        return utcHour >= 9;
-    } else { // month == 11
-        if (day < firstSunday) return true;
-        if (day > firstSunday) return false;
-        return utcHour < 8;
-    }
+static void formatTime12(const struct tm& t, char* outBuf, size_t outLen) {
+    int hour12 = t.tm_hour % 12;
+    if (hour12 == 0) hour12 = 12;
+    snprintf(outBuf, outLen, "%d:%02d%c", hour12, t.tm_min, t.tm_hour >= 12 ? 'P' : 'A');
 }
 
 void formatLocalStartFromIsoUtc(const char* isoUtc, char* outBuf, size_t outLen) {
-    if (!isoUtc || strlen(isoUtc) < 16) {
-        strlcpy(outBuf, "TBD", outLen);
-        return;
-    }
-
-    int y  = atoi(isoUtc);
-    int m  = atoi(isoUtc + 5);
-    int d  = atoi(isoUtc + 8);
-    int hr = atoi(isoUtc + 11);
-    int mn = atoi(isoUtc + 14);
-
-    int offsetHours = isCalgaryDstUtc(y, m, d, hr) ? -6 : -7;
-    // Sports feeds are consistently displaying one hour earlier than local game time.
-    int localHour = hr + offsetHours + 1;
-    while (localHour < 0) localHour += 24;
-    while (localHour >= 24) localHour -= 24;
-
-    int hour12 = localHour % 12;
-    if (hour12 == 0) hour12 = 12;
-    char ampm = (localHour >= 12) ? 'P' : 'A';
-    snprintf(outBuf, outLen, "%d:%02d%c", hour12, mn, ampm);
+    struct tm localTm;
+    if (isoUtcToLocal(isoUtc, localTm)) formatTime12(localTm, outBuf, outLen);
+    else strlcpy(outBuf, "TBD", outLen);
 }
 
 void formatCalgaryCurrentTime(char* outBuf, size_t outLen) {
-    time_t utcNow = time(nullptr);
-    if (utcNow < 1700000000) { strlcpy(outBuf, "--:--", outLen); return; }
-    struct tm utcTime;
-    if (!gmtime_r(&utcNow, &utcTime)) { strlcpy(outBuf, "--:--", outLen); return; }
-    int year = utcTime.tm_year + 1900;
-    int month = utcTime.tm_mon + 1;
-    int day = utcTime.tm_mday;
-    int localHour = utcTime.tm_hour + (isCalgaryDstUtc(year, month, day, utcTime.tm_hour) ? -6 : -7) + 1;
-    while (localHour < 0) localHour += 24;
-    while (localHour >= 24) localHour -= 24;
-    int hour12 = localHour % 12;
-    if (hour12 == 0) hour12 = 12;
-    char ampm = localHour >= 12 ? 'P' : 'A';
-    snprintf(outBuf, outLen, "%d:%02d%c", hour12, utcTime.tm_min, ampm);
+    time_t now = time(nullptr);
+    struct tm localTm;
+    if (now < 1700000000 || !localtime_r(&now, &localTm)) { strlcpy(outBuf, "--:--", outLen); return; }
+    formatTime12(localTm, outBuf, outLen);
 }
 
 void formatLocalDayFromIsoUtc(const char* isoUtc, char* outBuf, size_t outLen) {
     static const char* days[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
-    if (!isoUtc || strlen(isoUtc) < 16) { strlcpy(outBuf, "DAY", outLen); return; }
-    int y = atoi(isoUtc), m = atoi(isoUtc + 5), d = atoi(isoUtc + 8), hr = atoi(isoUtc + 11);
-    int localHour = hr + (isCalgaryDstUtc(y, m, d, hr) ? -6 : -7) + 1;
-    if (localHour < 0) {
-        d--;
-        if (d < 1) {
-            if (--m < 1) { m = 12; y--; }
-            static const int monthDays[] = {31,28,31,30,31,30,31,31,30,31,30,31};
-            d = monthDays[m - 1] + ((m == 2 && (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0))) ? 1 : 0);
-        }
-    } else if (localHour >= 24) {
-        d++;
-        static const int monthDays[] = {31,28,31,30,31,30,31,31,30,31,30,31};
-        int maxDay = monthDays[m - 1] + ((m == 2 && (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0))) ? 1 : 0);
-        if (d > maxDay) { d = 1; if (++m > 12) { m = 1; y++; } }
-    }
-    static const int offsets[] = {0,3,2,5,0,3,5,1,4,6,2,4};
-    int yy = y - (m < 3 ? 1 : 0);
-    int dow = (yy + yy / 4 - yy / 100 + yy / 400 + offsets[m - 1] + d) % 7;
-    strlcpy(outBuf, days[dow], outLen);
+    struct tm localTm;
+    if (isoUtcToLocal(isoUtc, localTm)) strlcpy(outBuf, days[localTm.tm_wday], outLen);
+    else strlcpy(outBuf, "DAY", outLen);
 }
 
 static bool containsIgnoreCase(const char* text, const char* word) {
@@ -1309,7 +1266,7 @@ void setup() {
     if (WiFi.status() == WL_CONNECTED) {
         Serial.print("Wi-Fi connected! IP: ");
         Serial.println(WiFi.localIP());
-        configTzTime("MST7MDT,M3.2.0,M11.1.0", "pool.ntp.org", "time.nist.gov");
+        configTzTime(CALGARY_TZ, "pool.ntp.org", "time.nist.gov");
         struct tm timeinfo;
         if (getLocalTime(&timeinfo, 10000)) {
             Serial.print("NTP synced: ");

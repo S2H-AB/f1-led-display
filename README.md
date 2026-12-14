@@ -24,7 +24,7 @@ Sports feeds refresh about once per minute. NFL, NHL, NBA, and MLB games use a c
 - Live screens show the score and game clock. NFL screens show a football icon beside the score for the team with possession. NFL/NBA halftime displays `HALF`; NHL intermission displays `INT`.
 - Final scores remain in the full-screen game rotation for 10 minutes after the firmware first sees a final status. They then leave the full-screen rotation and enter the ticker. Final scores stay ticker-eligible for up to 24 hours.
 - The 10-minute final timer is held in memory. If the board restarts while a game is final, its timer starts again the first time the firmware sees that final status.
-- Scheduled sports times and the Calgary clock include a one-hour display adjustment for the observed offset.
+- Times use Calgary local time. Alberta stopped changing its clocks in 2026 and stays on UTC-6 all year; the firmware's time zone is set by `CALGARY_TZ` in `src/main.cpp`.
 
 ## Ticker
 
